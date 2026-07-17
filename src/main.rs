@@ -3,7 +3,7 @@ mod report;
 mod tui;
 mod types;
 
-use std::io::stdout;
+use std::io::{stdout, IsTerminal};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -520,42 +520,45 @@ fn main() {
         analysis::process_files(files, state_worker, process_config);
     });
 
-    if cfg.headless {
-        let _ = handle.join();
-    } else {
-        let mut terminal = match tui::setup_terminal() {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("Failed to initialise terminal: {}", e);
-                std::process::exit(1);
-            }
-        };
+    // Only attempt the interactive TUI when explicitly requested and stdout is
+    // actually a terminal. Falling back to headless instead of hard-erroring
+    // means the analysis (already running on `handle`) completes and its
+    // output files are still written when run from CI, cron, a pipe, or any
+    // other non-interactive context that forgot --headless.
+    if !cfg.headless && stdout().is_terminal() {
+        match tui::setup_terminal() {
+            Ok(mut terminal) => {
+                let tick = Duration::from_millis(80);
+                loop {
+                    let snap = state.lock().unwrap().clone();
+                    let _ = terminal.draw(|f| tui::render(f, &snap));
 
-        let tick = Duration::from_millis(80);
-        loop {
-            let snap = state.lock().unwrap().clone();
-            let _ = terminal.draw(|f| tui::render(f, &snap));
+                    if crossterm::event::poll(tick).unwrap_or(false) {
+                        if let Ok(Event::Key(key)) = event::read() {
+                            if key.code == KeyCode::Char('q') || key.code == KeyCode::Esc {
+                                break;
+                            }
+                        }
+                    }
 
-            if crossterm::event::poll(tick).unwrap_or(false) {
-                if let Ok(Event::Key(key)) = event::read() {
-                    if key.code == KeyCode::Char('q') || key.code == KeyCode::Esc {
+                    if matches!(
+                        snap.status,
+                        ProcessingStatus::Completed | ProcessingStatus::Error(_)
+                    ) {
+                        thread::sleep(Duration::from_millis(600));
                         break;
                     }
                 }
-            }
 
-            if matches!(
-                snap.status,
-                ProcessingStatus::Completed | ProcessingStatus::Error(_)
-            ) {
-                thread::sleep(Duration::from_millis(600));
-                break;
+                tui::restore_terminal(&mut terminal);
+            }
+            Err(e) => {
+                eprintln!("Warning: could not initialise terminal ({}); continuing in headless mode.", e);
             }
         }
-
-        tui::restore_terminal(&mut terminal);
-        let _ = handle.join();
     }
+
+    let _ = handle.join();
 
     // ----- Report export & terminal summary -----
     let snap = state.lock().unwrap().clone();

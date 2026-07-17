@@ -1693,13 +1693,21 @@ fn process_paired_files(
     let r1_size = std::fs::metadata(&r1_path).map(|m| m.len()).unwrap_or(0);
     let r2_size = std::fs::metadata(&r2_path).map(|m| m.len()).unwrap_or(0);
 
+    let trim_path_r1 = config.trim_output.then(|| {
+        format!("{}/{}_trimmed.fastq.gz", config.output_dir, output_stem(&r1_path))
+    });
+    let trim_path_r2 = config.trim_output.then(|| {
+        format!("{}/{}_trimmed.fastq.gz", config.output_dir, output_stem(&r2_path))
+    });
+
     {
         let mut s = state.lock().unwrap();
         let mut stats = FileStats::new(r1_path.clone(), r1_size + r2_size);
-        stats.trim_output_path = config.trim_output.then(|| {
-            format!("{}/{}_trimmed.fastq.gz", config.output_dir, output_stem(&r1_path))
-        });
+        stats.trim_output_path = trim_path_r1.clone();
         s.current = Some(stats);
+        if let (Some(ref p1), Some(ref p2)) = (&trim_path_r1, &trim_path_r2) {
+            s.log(LogLevel::Info, format!("Trim output:  R1→ {}  R2→ {}", p1, p2));
+        }
     }
 
     let mut r1_reader = match parse_fastx_file(&r1_path) {
@@ -1724,6 +1732,35 @@ fn process_paired_files(
         }
     };
 
+    let mut trim_writer_r1: Option<Box<dyn std::io::Write>> = if let Some(ref tp) = trim_path_r1 {
+        match open_writer(tp) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                let msg = format!("Cannot open trim output {}: {}", tp, e);
+                let mut s = state.lock().unwrap();
+                s.log(LogLevel::Error, msg.clone());
+                s.status = ProcessingStatus::Error(msg);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let mut trim_writer_r2: Option<Box<dyn std::io::Write>> = if let Some(ref tp) = trim_path_r2 {
+        match open_writer(tp) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                let msg = format!("Cannot open trim output {}: {}", tp, e);
+                let mut s = state.lock().unwrap();
+                s.log(LogLevel::Error, msg.clone());
+                s.status = ProcessingStatus::Error(msg);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     // Running totals — same fields as single-file processing
     let mut read_count = 0u64;
     let mut total_bases = 0u64;
@@ -1734,6 +1771,9 @@ fn process_paired_files(
     let mut q30_bases = 0u64;
     let mut adapter_hits = 0u64;
     let mut reads_filtered = 0u64;
+    let mut trimmed_reads = 0u64;
+    let mut trimmed_bases_removed = 0u64;
+    let mut trimmed_by_adapter: HashMap<String, u64> = HashMap::new();
     let mut min_length = u64::MAX;
     let mut max_length = 0u64;
     let mut bytes = 0u64;
@@ -1830,6 +1870,38 @@ fn process_paired_files(
             })
             .reduce(BatchAccum::default, BatchAccum::merge);
 
+        // --- Trim output (sequential to preserve order) ---
+        // A pair is written only if BOTH mates survive trimming/filtering, so the
+        // R1 and R2 output files stay in lockstep for downstream paired-end tools.
+        if config.trim_output {
+            for (r1, r2) in &batch {
+                let t1 = trim_record(&r1.seq, r1.qual.as_deref(), config);
+                let t2 = trim_record(&r2.seq, r2.qual.as_deref(), config);
+                if let (Some((seq1, qual1, name1)), Some((seq2, qual2, name2))) = (t1, t2) {
+                    if let Some(name) = name1 {
+                        trimmed_bases_removed += r1.seq.len() as u64 - seq1.len() as u64;
+                        *trimmed_by_adapter.entry(name.to_string()).or_insert(0) += 1;
+                        trimmed_reads += 1;
+                    }
+                    if let Some(name) = name2 {
+                        trimmed_bases_removed += r2.seq.len() as u64 - seq2.len() as u64;
+                        *trimmed_by_adapter.entry(name.to_string()).or_insert(0) += 1;
+                        trimmed_reads += 1;
+                    }
+                    if let Some(ref mut w) = trim_writer_r1 {
+                        if let Err(e) = write_fastq_record(w, &r1.id, seq1, qual1) {
+                            state.lock().unwrap().log(LogLevel::Warning, format!("Trim write error (R1): {}", e));
+                        }
+                    }
+                    if let Some(ref mut w) = trim_writer_r2 {
+                        if let Err(e) = write_fastq_record(w, &r2.id, seq2, qual2) {
+                            state.lock().unwrap().log(LogLevel::Warning, format!("Trim write error (R2): {}", e));
+                        }
+                    }
+                }
+            }
+        }
+
         if config.flags.duplication_check {
             for &fp in &acc.fingerprints {
                 hll_pe.insert(&fp);
@@ -1887,6 +1959,8 @@ fn process_paired_files(
                 cur.q20_bases = q20_bases;
                 cur.q30_bases = q30_bases;
                 cur.adapter_hits = adapter_hits;
+                cur.trimmed_reads = trimmed_reads;
+                cur.trimmed_bases_removed = trimmed_bases_removed;
                 cur.min_length = min_length;
                 cur.max_length = max_length;
                 cur.bytes_processed = bytes.min(r1_size + r2_size);
@@ -1898,6 +1972,9 @@ fn process_paired_files(
             }
         }
     }
+
+    drop(trim_writer_r1);
+    drop(trim_writer_r2);
 
     let dup_rate_pe = if config.flags.duplication_check && read_count > 0 {
         let unique_est = hll_pe.len() as u64;
@@ -1916,6 +1993,9 @@ fn process_paired_files(
         cur.q30_bases             = q30_bases;
         cur.adapter_hits          = adapter_hits;
         cur.reads_filtered        = reads_filtered;
+        cur.trimmed_reads         = trimmed_reads;
+        cur.trimmed_bases_removed = trimmed_bases_removed;
+        cur.trimmed_by_adapter    = trimmed_by_adapter;
         cur.min_length            = min_length;
         cur.max_length            = max_length;
         cur.bytes_processed       = r1_size + r2_size;
