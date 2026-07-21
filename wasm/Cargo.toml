@@ -15,7 +15,6 @@ serde_json = "1"
 aho-corasick = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 memchr = "2"
-js-sys = "0.3"
 flate2 = { version = "1", features = ["zlib-rs"], default-features = false }  # same gzip backend as the native CLI; zlib-rs is pure Rust and runs fine on wasm32
 
 [profile.release]

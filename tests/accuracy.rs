@@ -34,20 +34,6 @@ mod accuracy {
         f
     }
 
-    fn parse_fixture(path: &str) -> (u64, u64, f64, f64) {
-        // Returns (read_count, total_bases, gc_pct, avg_quality)
-        // Computed by hand:
-        //   reads:       4
-        //   bases:       80
-        //   GC bases:    read1(10) + read2(20) + read3(0) + read4(0) = 30
-        //   GC%:         30/80 * 100 = 37.5%
-        //   qual sum:    read1(40*20) + read2(20*20) + read3(40*20) + read4(0*20)
-        //              = 800 + 400 + 800 + 0 = 2000
-        //   avg qual:    2000 / 80 = 25.0
-        let _ = path;
-        (4, 80, 37.5, 25.0)
-    }
-
     // ---------------------------------------------------------------------------
     // Tests using our own analysis engine
     // ---------------------------------------------------------------------------
@@ -57,7 +43,6 @@ mod accuracy {
         let tmp = write_fixture();
         let path = tmp.path().to_str().unwrap().to_string();
 
-        use std::sync::{Arc, Mutex};
         // Import our modules via the crate root (tests/ is outside src/)
         // We call the binary and parse stdout instead, to avoid module path issues.
         // Alternatively, run headless and parse JSON output.

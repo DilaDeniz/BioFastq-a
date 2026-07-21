@@ -269,7 +269,7 @@ pub fn analyze(data: &[u8], filename: &str, timestamp: &str, elapsed_ms: f64) ->
 /// Version exposed to JavaScript for capability detection.
 #[wasm_bindgen]
 pub fn version() -> String {
-    "2.3.1-wasm".to_string()
+    concat!(env!("CARGO_PKG_VERSION"), "-wasm").to_string()
 }
 
 // ---------------------------------------------------------------------------
