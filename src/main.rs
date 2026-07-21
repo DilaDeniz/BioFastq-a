@@ -558,7 +558,14 @@ fn main() {
         }
     }
 
-    let _ = handle.join();
+    if let Err(e) = handle.join() {
+        let msg = e.downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| e.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        eprintln!("\nAnalysis failed: worker thread panicked: {}", msg);
+        std::process::exit(1);
+    }
 
     // ----- Report export & terminal summary -----
     let snap = state.lock().unwrap().clone();

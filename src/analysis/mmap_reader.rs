@@ -67,9 +67,9 @@ impl MmapFastq {
 
         // Header line: '@' + id + '\n'
         let id_end = memchr(b'\n', mmap)?;
-        // id bytes are mmap[1..id_end] (skip '@')
+        // id bytes are mmap[1..id_end] (skip '@'); trim a trailing '\r' for CRLF files
         let id_start = base + 1;
-        let id_len   = id_end.saturating_sub(1); // exclude '@'
+        let id_len   = trim_len(mmap, id_end).saturating_sub(1); // exclude '@'
 
         // Sequence line
         let seq_start_rel = id_end + 1;
@@ -82,13 +82,17 @@ impl MmapFastq {
         let plus_buf       = &self.mmap[base + plus_start_rel..];
         let plus_end       = memchr(b'\n', plus_buf)?;
 
-        // Quality line
+        // Quality line — the final record in a file need not end in '\n'
         let qual_start_rel = plus_start_rel + plus_end + 1;
         let qual_buf       = &self.mmap[base + qual_start_rel..];
-        let qual_end       = memchr(b'\n', qual_buf).unwrap_or(qual_buf.len());
+        let qual_nl        = memchr(b'\n', qual_buf);
+        let qual_end       = qual_nl.unwrap_or(qual_buf.len());
         let qual_len       = trim_len(qual_buf, qual_end);
 
-        self.pos = base + qual_start_rel + qual_end + 1;
+        // Only skip past a newline byte if one was actually found; otherwise we're
+        // at EOF and advancing by the implicit "+1" would push `pos` past the end
+        // of the mmap, panicking on the next call's slice indexing.
+        self.pos = base + qual_start_rel + qual_end + if qual_nl.is_some() { 1 } else { 0 };
 
         Some(RecordRange {
             id_start,

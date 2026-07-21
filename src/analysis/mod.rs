@@ -1821,7 +1821,13 @@ fn process_paired_files(
             // after this point by one record.
             let r2 = loop {
                 match r2_reader.next() {
-                    None => break None, // R2 ended early — truncated pair
+                    None => {
+                        // R2 ended early — the just-consumed R1 record has no mate and
+                        // is dropped; warn so a truncated R2 file doesn't fail silently.
+                        state.lock().unwrap().log(LogLevel::Warning,
+                            "R2 ended before R1 — dropping unpaired trailing R1 record(s).".to_string());
+                        break None;
+                    }
                     Some(Err(e)) => {
                         state.lock().unwrap().log(LogLevel::Warning, format!("R2 bad record: {}", e));
                         continue;
