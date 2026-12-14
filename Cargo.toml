@@ -2,7 +2,7 @@
 name = "biofastq-a"
 version = "2.4.0"
 edition = "2021"
-rust-version = "1.86"
+rust-version = "1.88"
 description = "BioFastq-A - High-performance FASTQ/FASTA quality control, trimming and reporting"
 license = "MIT"
 repository = "https://github.com/DilaDeniz/BioFastq-a"

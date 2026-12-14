@@ -8,4 +8,4 @@ export CARGO_PROFILE_RELEASE_STRIP=false
 # issues in some conda-build environments.
 export CARGO_HOME="${SRC_DIR}/.cargo-home"
 
-cargo install --path . --root "${PREFIX}"
+cargo install --locked --no-track --path . --root "${PREFIX}"

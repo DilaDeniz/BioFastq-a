@@ -1,5 +1,5 @@
 class BiofastqA < Formula
-  desc "High-performance FASTQ/FASTA quality analysis — written in Rust"
+  desc "Fast FASTQ/FASTA quality control, trimming and reporting"
   homepage "https://github.com/DilaDeniz/BioFastq-a"
   url "https://github.com/DilaDeniz/BioFastq-a/archive/refs/tags/v2.3.0.tar.gz"
   sha256 "1046cf0638c3e7c02078901797a9e4523599a86f7422d71a3db1a6e4dfd425b8"
@@ -38,8 +38,10 @@ class BiofastqA < Formula
       IIIIIIIIIIIIIIIIIIIII
     FASTQ
 
-    system bin/"biofastq-a", "test.fastq", "--headless", "--output-dir", testpath
-    assert_predicate testpath/"test_report.html", :exist?
-    assert_predicate testpath/"test_report.json", :exist?
+    system bin/"biofastq-a", "test.fastq", "--headless", "--output-dir", testpath, "--tsv"
+    assert_path_exists testpath/"test_report.html"
+    assert_path_exists testpath/"test_report.json"
+    assert_match "test\ttest.fastq\tFASTQ\t4\t", (testpath/"test_summary.tsv").read
+    assert_match version.to_s, shell_output("#{bin}/biofastq-a --version")
   end
 end

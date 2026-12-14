@@ -4,6 +4,96 @@ All notable changes to BioFastq-A are documented here.
 
 ---
 
+## [2.4.0] — 2026-12-14
+
+### Summary
+
+v2.4.0 rebuilds the analysis on one shared core used by both the command-line tool and the browser build, so both
+produce identical results. QC is 1.8–2.3× faster and trimming 3.8× faster than v2.3.1. Reports are correct in QC-only
+mode. The release adds paired-end insert-size analysis, broader input support (bzip2, xz, zstd, stdin, Phred+64),
+new QC modules and filters, TSV output, a CI quality gate, browser-side trimming, and CI/release automation.
+
+### Breaking changes
+
+- **QC-only runs now report the raw reads.** v2.3 clipped adapters and dropped reads shorter than 20 bp even
+  without `--trim`, so read counts, lengths and N50 in plain QC reports described modified reads. Raw statistics are
+  now reported unless a processing option is given. With processing, the main statistics describe the processed
+  reads and the raw ones are in `before_processing` (JSON) and the before/after table (HTML).
+- Minimum Rust version is 1.88 (needed by the locked dependencies).
+- JSON reports are `schema_version: 2`. All v2.3 keys are still present; new data is in new keys.
+- Reports for `x.fastq.gz` are named `x_report.html` (previously `x.fastq_report.html`).
+
+### New features
+
+- **Input:** compression detected from content, not the extension: gzip/BGZF (multi-member), bzip2, xz, zstd. Also
+  plain stdin (`-`), FASTA detection, Phred+64 auto-detection and conversion (`--phred64`, `--phred33`),
+  `--max-reads`, and `--strict` (abort on malformed records; by default they are skipped and counted).
+- **Paired-end:** `--paired` pairs many files by name. Insert-size histogram and overlap rate from R1/R2
+  alignment; overlap-based adapter trimming (`--overlap-len`, `--overlap-diff`); pairs are kept or dropped together;
+  per-mate statistics.
+- **QC modules:** per-position adapter content curves and per-adapter counts (MGI/DNBSEQ adapters added);
+  5-mer observed/expected enrichment; expected-errors distribution; error-weighted mean quality; Q10 base fraction;
+  duplication-level histogram; GC deviation from the fitted normal; Illumina header metadata (instrument, run,
+  flowcell, lanes, index/barcode frequencies, chastity-filtered reads); median length.
+- **Duplication:** exact for up to 2 M distinct sequences, then a mergeable HyperLogLog sketch (≈ 0.8 % error).
+- **Trimming and filters:** partial adapters at the 3′ end (`--adapter-min-overlap`), `--max-length`,
+  `--max-ee`, `--low-complexity`, `--out1`/`--out2` (including stdout), and `--compression-level`.
+- **Outputs:** `--tsv` summary, `--fail-on warn|fail` (exit status 2, for CI), `--quiet`, shell completions
+  (`--completions`), `batch_report.json`, and the command line recorded in every report.
+- **HTML report:** rewritten as data plus one chart renderer. Charts are HiDPI with tooltips, a light/dark theme,
+  and PNG/CSV export per chart; tables are sortable. Adds a module matrix, a before/after table, trimming and filter
+  breakdowns, header metadata, and all-sample overlays in batch and comparison reports.
+- **Suggestions** are computed from the processed reads, so they name what the chosen options left unfixed.
+  New ones cover N content, expected errors, unidentified overrepresented sequences (`--adapter`), Phred+64 and
+  duplication.
+- **Browser build** (docs/): now the shared core compiled to WebAssembly. Adds gzip input, trimming with download
+  of the processed reads, HTML/JSON/TSV/MultiQC downloads, presets, a multi-file queue running in a Web Worker,
+  the equivalent CLI command line, and dark mode. A JavaScript `Analysis` API is exported.
+- **Library:** `biofastq_a` is usable as a Rust crate (`engine::analyze_file`, `engine::analyze_pair`,
+  `core::analyze_bytes`). The analysis core builds without the native feature.
+
+### Performance
+
+| Mode (1M × 150 bp, 4 cores) | v2.3.1 | v2.4.0 |
+|---|---:|---:|
+| plain FASTQ, QC | 1.17 s | 0.51 s |
+| gzip FASTQ, QC | 2.49 s | 1.37 s |
+| `--trim --poly-g --cut-right` | 10.51 s | 2.80 s |
+| `--fast` | 1.06 s | 0.28 s |
+
+- A reader thread feeds ordered parallel chunk processing over a bounded channel. Plain FASTQ is read zero-copy
+  from a memory map; compressed input is streamed, so memory is bounded for any file size.
+- Processed reads are gzip-compressed in parallel as independent gzip members (valid multi-member gzip).
+- One chunk analysis replaces five duplicated loops. Modules disabled with `--no-*` cost nothing.
+
+### Bug fixes
+
+- QC-only statistics described adapter-clipped, length-filtered reads (see Breaking changes).
+- The per-position quality quartiles were wrong when a quartile fell on Phred 0 (a zero value was used as the
+  “not found yet” marker).
+- The poly-G suggestion fired on the last 10 positions even when few reads reached them, and used an absolute G
+  threshold. It now uses well-covered positions only and compares the tail with the read body.
+- Reads-over-time buckets for ONT runs had an off-by-one count.
+- Records read through the memory map are validated exactly like streamed ones (header, separator,
+  sequence/quality length). In paired-end mode a malformed record drops its pair, so the mates stay aligned.
+- Progress for compressed input is measured on compressed bytes, so the bar reaches 100 %.
+- `test_data/sample.fastq`: 100 records had quality strings longer than their sequences.
+
+### Project
+
+- GitHub Actions:
+  - CI: fmt, clippy with `-D warnings`, tests on Linux, macOS and Windows, MSRV, the WebAssembly build with a
+    CLI/browser parity check, and the Docker image.
+  - Release workflow: binaries for 6 targets with checksums, a GitHub release from the changelog, and a GHCR image.
+  - Dependabot.
+- Tests: 74 Rust tests (unit, engine and CLI end-to-end, all checked against independently computed reference
+  values), plus the JavaScript parity check.
+- `benchmark.sh` is reproducible and opt-in: it no longer runs `git pull` or installs software.
+- Dockerfile: the dependency-caching stub no longer matched the library + binary layout. It now uses BuildKit
+  cache mounts, and the image is built and smoke-tested in CI.
+
+---
+
 ## [2.3.1] — 2026-06-24
 
 ### Summary

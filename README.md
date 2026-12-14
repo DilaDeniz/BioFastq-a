@@ -4,545 +4,440 @@
 
 # BioFastq-A
 
-**The fastest FASTQ/FASTA quality analysis tool — written in Rust**
+**Fast FASTQ/FASTA quality control, trimming and reporting, written in Rust**
 
+[![CI](https://github.com/DilaDeniz/BioFastq-a/actions/workflows/ci.yml/badge.svg)](https://github.com/DilaDeniz/BioFastq-a/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
-[![Version](https://img.shields.io/badge/version-2.3.1-blue.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
+[![Version](https://img.shields.io/badge/version-2.4.0-blue.svg)](CHANGELOG.md)
 [![Bioconda](https://img.shields.io/conda/dn/bioconda/biofastq-a.svg?label=Bioconda)](https://anaconda.org/bioconda/biofastq-a)
 
-No Java. No Python. No internet required. Just one binary.
-
-**Faster than fastp. Faster than FastQC. Does more than both.**
+One self-contained binary · no Java, no Python · also runs [in the browser](https://diladeniz.github.io/BioFastq-a/)
 
 </div>
 
 ---
 
-## Benchmark
+BioFastq-A reads FASTQ or FASTA (plain, gzip/BGZF, bzip2, xz, zstd or stdin) and in a single pass:
 
-Synthetic benchmark — **1M reads × 150bp, 302 MB FASTQ, 4 threads, cold cache**
+- computes the FastQC module set with pass/warn/fail calls, plus N50/N90, expected errors, k-mer enrichment, Illumina tile/lane/barcode statistics, paired-end insert sizes and ONT run statistics;
+- optionally trims and filters the reads (adapters, paired-end overlap, poly-G/X, sliding-window and per-base quality, hard trims, length, N, mean quality, expected errors, complexity), reporting statistics both before and after;
+- writes a self-contained interactive HTML report, JSON (schema v2), a TSV summary and MultiQC custom content, and suggests trimming options from what it found;
+- shows a live terminal dashboard, or a progress line in scripts.
 
-| Tool | Time | Throughput | Language |
-|------|------|-----------|----------|
-| **BioFastq-A** | **2.1s** | **469K reads/s · 141 MB/s** | Rust |
-| fastp 0.23.4 | 5.0s | 200K reads/s · 60 MB/s | C++ |
-| FastQC 0.12.1 | 14.3s | 70K reads/s · 21 MB/s | Java |
+## Contents
 
-BioFastq-A is **2.4× faster than fastp** and **6.8× faster than FastQC** — while running *more* analyses than either.
-
-Real Illumina data — **SRR38033288** (43.5M reads · 6.08 Gbp · ~14 GB · 4 threads · cold cache · WSL2)
-
-| Tool | Time |
-|------|------|
-| **BioFastq-A** | **33s** |
-| fastp | 58s |
-| FastQC | 168s |
+[Benchmarks](#benchmarks) · [Install](#installation) · [Quick start](#quick-start) · [Options](#command-line-options) · [Outputs](#output-files) · [QC modules](#qc-modules) · [Trimming](#trimming-and-filtering) · [Browser version](#browser-version-webassembly) · [Pipelines](#pipeline-integration) · [How it works](#how-it-works) · [Development](#development)
 
 ---
 
-## Browser / WebAssembly Version
+## Benchmarks
 
-BioFastq-A runs entirely in the browser via WebAssembly — no installation, no server, no data upload. Drop a FASTQ file on the page and get the same HTML report back in your tab.
+Gzipped FASTQ, 1,000,000 reads × 150 bp, 4 vCPU (Linux x86-64), best of 3 runs, warm cache. Produced with [`benchmark.sh`](benchmark.sh).
 
-```bash
-# Build (requires wasm-pack: cargo install wasm-pack)
-cd wasm && ./build.sh
+| Command | Wall time | Peak memory |
+|---|---:|---:|
+| **biofastq-a** (QC) | **1.26 s** | **124 MB** |
+| fastp 0.23.4 `-A -G -Q -L` (QC; also rewrites the reads) | 4.53 s | 1,322 MB |
+| **biofastq-a `--trim`** (adapters, length filter, gzip output) | **2.63 s** | **209 MB** |
+| **biofastq-a `--trim --cut-right --poly-g`** | **2.74 s** | **211 MB** |
+| fastp 0.23.4 (default trimming, gzip output) | 6.63 s | 1,771 MB |
 
-# Serve locally
-cd wasm/www && python3 -m http.server 8080
-# → open http://localhost:8080
-```
+<!-- NA12878 -->
 
-The `wasm/` directory is a self-contained Cargo project. A deployed version can be hosted on any static file server — GitHub Pages, Netlify, S3, Vercel, etc.
+Version 2.4.0 against 2.3.1 on the same machine and data:
 
-### Metrics: identical to the native CLI
+| Mode | v2.3.1 | v2.4.0 | Speed-up |
+|---|---:|---:|---:|
+| Plain FASTQ, QC | 1.17 s | 0.51 s | 2.3× |
+| gzip FASTQ, QC | 2.49 s | 1.37 s | 1.8× |
+| `--trim --poly-g --cut-right` | 10.51 s | 2.80 s | 3.8× |
+| `--fast` | 1.06 s | 0.28 s | 3.8× |
 
-Every metric the native binary computes — per-base quality boxplots, GC distribution, adapter detection, k-mer frequency, N50/N90, duplication estimate, overrepresented sequences, long-read scatter — is computed identically in the browser version. The HTML report format is the same file.
-
-### Why it is slower than the native binary
-
-| Constraint | Native | WebAssembly |
-|------------|--------|-------------|
-| Threads | Rayon parallel fold (all cores) | Single-threaded (WASM threads are experimental) |
-| I/O | `memmap2` — OS maps file into address space, zero-copy | File API — browser reads file, copies into WASM heap |
-| SIMD | AVX2 / SSE4 (256-bit vectors) | WebAssembly SIMD (128-bit only) |
-| Allocator | System allocator | `wasm-bindgen` default allocator |
-
-The net result is approximately **3–8× slower** than the native binary. A 200 MB file that takes ~0.7 s natively completes in roughly 5–15 s in the browser. For interactive QC of files you can conveniently open in a browser this is entirely acceptable.
-
-### What the browser version does NOT lose
-
-- All quality metrics — every chart, every statistic is identical to the CLI
-- Offline capability — once loaded the `.wasm` binary is cached; no internet needed
-- Privacy — **your sequencing data never leaves your machine**, not even to GitHub's servers
-
-### Limitations (browser only)
-
-- Compressed (`.gz`) files not supported — decompress first with `gunzip`
-- No adapter trimming output (QC report only)
-- No paired-end mode — analyse R1 and R2 separately
+Reproduce with `./benchmark.sh your.fastq.gz` (single-end), `./benchmark.sh R1.fq.gz R2.fq.gz` (paired-end), or
+`./benchmark.sh` with no arguments to stream a subsample of NA12878 (ERR194147) from ENA. fastp and FastQC are
+included when installed.
 
 ---
 
 ## Installation
 
-### Bioconda (recommended)
+### Bioconda
 
 ```bash
 conda install -c bioconda biofastq-a
 ```
 
-### Build from source
+### Prebuilt binaries
 
-Requires [Rust ≥ 1.80](https://rustup.rs).
-
-```bash
-git clone https://github.com/DilaDeniz/BioFastq-a.git
-cd BioFastq-a
-cargo build --release
-# binary → target/release/biofastq-a
-```
-
-Enable native CPU optimisations (AVX2/SSE4 — recommended for maximum speed):
-
-```bash
-mkdir -p .cargo
-echo '[build]' > .cargo/config.toml
-echo 'rustflags = ["-C", "target-cpu=native"]' >> .cargo/config.toml
-cargo build --release
-```
-
-Install system-wide:
-
-```bash
-bash install.sh          # → /usr/local/bin (may need sudo)
-bash install.sh ~/bin    # → ~/bin (no sudo needed)
-```
+Each [release](https://github.com/DilaDeniz/BioFastq-a/releases) has binaries for Linux (x86-64 glibc and static
+musl, aarch64), macOS (Intel, Apple silicon) and Windows, with SHA-256 checksums.
 
 ### Docker
 
 ```bash
+docker pull ghcr.io/diladeniz/biofastq-a:latest
+docker run --rm -v "$PWD":/data ghcr.io/diladeniz/biofastq-a sample.fastq.gz
+# or build it yourself
 docker build -t biofastq-a .
-docker run --rm -v "$PWD":/data biofastq-a sample.fastq --headless
-docker run --rm -v "$PWD":/data biofastq-a *.fastq.gz --trim --output-dir /data/qc
 ```
 
----
+### From source
 
-## Quick Start
+Requires [Rust 1.88 or newer](https://rustup.rs) and a C compiler (for the bzip2/xz/zstd decoders).
 
 ```bash
-# Interactive TUI — live dashboard while processing
-biofastq-a sample.fastq
+git clone https://github.com/DilaDeniz/BioFastq-a.git
+cd BioFastq-a
+cargo build --release          # → target/release/biofastq-a
+bash install.sh                # copy to /usr/local/bin (or: bash install.sh ~/bin)
+```
 
-# Headless mode — for scripts and CI
-biofastq-a sample.fastq --headless --output-dir ./reports
+For a binary tuned to your own CPU only (not for distribution):
+`RUSTFLAGS="-C target-cpu=native" cargo build --release`.
 
-# Trim adapters, quality-filter, and analyse
-biofastq-a reads.fastq.gz --trim --poly-g --cut-right --output-dir ./qc
+Shell completions: `biofastq-a --completions bash > ~/.local/share/bash-completion/completions/biofastq-a`
+(also `zsh`, `fish`, `powershell`, `elvish`).
 
-# Paired-end mode
-biofastq-a R1.fastq.gz --in2 R2.fastq.gz --headless --output-dir ./qc
+---
 
-# Long-read mode (Oxford Nanopore / PacBio) — auto-detected or forced
-biofastq-a ont_reads.fastq --long-read --headless
+## Quick start
 
-# Compare two samples side by side
-biofastq-a sample1.fastq sample2.fastq --compare --headless
+```bash
+biofastq-a sample.fastq.gz                            # live dashboard, then reports in .
+biofastq-a *.fastq.gz --headless -o qc/               # batch: one report per file + batch_report.html
+biofastq-a R1.fq.gz --in2 R2.fq.gz --trim --poly-g    # paired-end trimming
+biofastq-a --paired *_R1_*.fq.gz *_R2_*.fq.gz -o qc/  # pair many files by name
+biofastq-a reads.fq.gz --trim --cut-right --min-length 50 --max-ee 2
+zcat run.fq.gz | biofastq-a - --headless              # stdin
+biofastq-a ont.fastq.gz --min-length 1000 --min-quality 10 --trim   # long reads (auto-detected)
+biofastq-a a.fq.gz b.fq.gz --compare                  # overlay samples in comparison.html
+biofastq-a *.fq.gz --headless --tsv --multiqc --fail-on fail        # CI gate, exit status 2 on FAIL
+```
 
-# Fast mode — skip heavy QC modules
-biofastq-a *.fastq.gz --fast --headless --output-dir ./reports
+Without a terminal (pipes, cron, CI, Docker) the dashboard is replaced by a progress line on stderr. Press `q` or
+Ctrl-C to cancel a run (exit status 130). A finished run prints a summary with suggested options (`biofastq-a test_data/sample.fastq --headless -o qc`):
 
-# MultiQC-compatible output for pipeline aggregation
-biofastq-a sample.fastq.gz --headless --multiqc --output-dir ./qc
+```
+  sample.fastq  [FASTQ]  FAIL
+    Reads        700
+    Bases        94.91 Kb
+    Length       mean 135.6 · min 31 · max 150 · N50 150 · N90 113
+    GC           49.84%
+    Quality      mean Q33.5 · error-weighted Q18.9 · ≥Q20 95.0% · ≥Q30 91.3% (bases)
+    Adapters     14.29% of reads · max curve 14.29%
+    Duplication  0.0% (exact)
+    Flags        Per-sequence GC content (warn), Sequence length (warn), Adapter content (fail), Per-tile quality (fail)
+    Suggested:
+      --trim                             14.3% of reads reach adapter sequence (mostly Illumina TruSeq Read 1)
+      --min-quality 20                   7.1% of reads have a mean quality below Q20
+      --max-ee 3                         7.1% of reads carry ≥ 5 expected errors
 
-# Open the report
-xdg-open ./qc/sample_report.html   # Linux
-open ./qc/sample_report.html       # macOS
+  HTML report    qc/sample_report.html
+  JSON report    qc/sample_report.json
 ```
 
 ---
 
-## All CLI Flags
+## Command-line options
 
-### Core Options
+`biofastq-a --help` lists everything. Inputs are positional; compression and FASTQ/FASTA are detected from the file
+contents, not the extension.
 
-| Flag | Description |
-|------|-------------|
-| `<file> [<file2> ...]` | Input FASTQ or FASTA files. Gzip (`.gz`) handled automatically. |
-| `--headless` | Run without interactive TUI. Use for scripts, CI, HPC. |
-| `--output-dir <dir>` | Directory for reports and trimmed output. Default: current directory. |
-| `--threads <N>` | Number of CPU threads. Default: all available cores. |
-| `--in2 <file>` | R2 file for paired-end mode (R1 is the positional argument). |
-| `--strict` | Abort on first malformed record. Default: skip and warn. |
-| `--version, -V` | Print version and exit. |
-| `--help, -h` | Show help message. |
+### Input
 
----
+| Option | Description |
+|---|---|
+| `FILE...` | FASTQ/FASTA files: plain, gzip/BGZF, bzip2, xz or zstd. `-` reads stdin. |
+| `--in2 FILE` | Paired-end mode: R2 file (the single positional file is R1). |
+| `--paired` | Pair the inputs by name (`S1_R1` ↔ `S1_R2`, `x_1.fq` ↔ `x_2.fq`) and run each pair in paired-end mode. |
+| `--max-reads N` | Analyse only the first N reads (pairs) of each input. |
+| `--phred64` / `--phred33` | Force the quality encoding (default: detected from the data). |
+| `--long-read` | Force long-read mode. Detected automatically from ONT headers or a median length above 1 kb. |
+| `--strict` | Abort on the first malformed record. By default malformed records are skipped and counted. |
 
-### Trimming Options
+### Output
 
-All trimming steps are applied in the correct biological order:
-**hard trim → sliding window → poly-G → quality trim 3′ → adapter → poly-X → length filter**
+| Option | Description |
+|---|---|
+| `-o, --output-dir DIR` | Directory for reports and processed reads (default `.`). |
+| `--no-html`, `--no-json` | Skip the HTML or JSON report. |
+| `--tsv` | Tab-separated summary, one row per file. |
+| `--multiqc` | MultiQC custom-content file. |
+| `--compare` | `comparison.html` with all inputs overlaid (needs at least 2 files). |
+| `--fail-on warn\|fail` | Exit with status 2 if any QC module reaches this level. |
+| `--headless` | No terminal dashboard (automatic when stdout is not a terminal). |
+| `-q, --quiet` | Errors only (implies `--headless`). |
+| `-t, --threads N` | Worker threads (default: all cores). |
 
-| Flag | Description |
-|------|-------------|
-| `--trim` | Trim adapter sequences and write cleaned reads to `<stem>_trimmed.fastq.gz`. |
-| `--adapter <seq>` | Additional adapter sequence to screen and trim. Repeatable. Combined with 7 built-in adapters. |
-| `--quality-trim <Q>` | Trim 3′ bases with Phred quality below Q (classic per-base trim). Default: off. |
-| `--poly-g [N]` | Trim poly-G tails of ≥ N consecutive G's. Default N=10. **Essential for NovaSeq/NextSeq** 2-color chemistry data where no-signal cycles produce G's. |
-| `--poly-x [N]` | Trim any homopolymer tail (A/T/C/G) of ≥ N bases. Default N=10. |
-| `--cut-right` | Sliding window 5′→3′: cut the read from the first window where mean quality < threshold to the end. Equivalent to Trimmomatic `SLIDINGWINDOW`. |
-| `--cut-front` | Sliding window: advance the read start past low-quality 5′ bases. |
-| `--cut-tail` | Sliding window: shrink the read end past low-quality 3′ bases. |
-| `--window-size <N>` | Window size for all sliding window trims. Default: 4. |
-| `--window-quality <Q>` | Phred quality threshold for all sliding window trims. Default: 20. |
-| `--trim-front <N>` | Hard-trim exactly N bases from every read's 5′ end unconditionally. |
-| `--trim-tail <N>` | Hard-trim exactly N bases from every read's 3′ end unconditionally. |
-| `--min-length <N>` | Discard reads shorter than N bp after all trimming. Default: 20. |
+### QC modules
 
----
+| Option | Skips |
+|---|---|
+| `--no-kmer` | k-mer enrichment |
+| `--no-duplication` | duplication rate and level histogram |
+| `--no-per-tile` | Illumina header parsing: tiles, lanes, barcodes, chastity filter |
+| `--no-overrep` | overrepresented sequences |
+| `--no-adapter` | adapter detection |
+| `--fast` | all of the above except adapters |
 
-### Per-Read Filtering Options
+### Trimming and filtering
 
-Applied after all trimming. Reads that fail are counted and reported.
-
-| Flag | Description |
-|------|-------------|
-| `--min-quality <Q>` | Discard reads whose mean Phred quality (after trimming) is below Q. |
-| `--max-n <N>` | Discard reads containing more than N uncalled (N) bases. |
-
----
-
-### QC Module Toggles
-
-All modules are **on by default**. Disable expensive modules on constrained systems or when the data type makes them irrelevant.
-
-| Flag | What it skips | When to use |
-|------|--------------|-------------|
-| `--no-kmer` | 4-mer frequency analysis | When speed matters more than k-mer enrichment |
-| `--no-duplication` | HyperLogLog duplicate estimation | Very large files where even HLL overhead matters |
-| `--no-per-tile` | Per-tile Illumina quality | Non-Illumina data (ONT, PacBio, Ion Torrent) |
-| `--no-overrep` | Overrepresented sequence detection | Non-Illumina or very large files |
-| `--no-adapter` | Adapter content analysis | Already-trimmed data |
-| `--fast` | kmer + duplication + per-tile + overrep | Quick QC pass, skips all heavy modules |
-
----
-
-### Output Options
-
-| Flag | Description |
-|------|-------------|
-| `--no-html` | Skip HTML report generation. |
-| `--no-json` | Skip JSON report generation. |
-| `--multiqc` | Write a MultiQC-compatible `<stem>_mqc.json` file. Drop it next to your `multiqc_data/` directory and run `multiqc .` |
-| `--compare` | When processing two or more files, generate a side-by-side `comparison.html` report comparing the first two files. Works for both short-read and long-read data. |
+| Option | Description |
+|---|---|
+| `--trim` | Clip adapters and write processed reads to `<sample>_trimmed.fastq.gz`. |
+| `--out1 FILE`, `--out2 FILE` | Output paths for processed reads (`.gz` → gzip, `-` → stdout). `--out1` alone also enables output. |
+| `--compression-level N` | gzip level of processed reads, 0–9 (default 4). |
+| `--adapter SEQ` | Extra adapter to detect and trim (repeatable, ≥ 6 bp of A/C/G/T/N). |
+| `--adapter-min-overlap N` | Shortest partial adapter trimmed at the 3′ end (default 5; 0 = full matches only). |
+| `--trim-front N`, `--trim-tail N` | Remove N bases from every read's 5′ / 3′ end. |
+| `--cut-front`, `--cut-tail`, `--cut-right` | Sliding-window quality trimming (5′ end, 3′ end, or cut at the first bad window). |
+| `--window-size N`, `--window-quality Q` | Window for the `--cut-*` options (default 4 bp, Q20). |
+| `--poly-g [N]` | Trim poly-G tails of at least N bp (default 10): no-signal calls on two-colour instruments (NovaSeq, NextSeq, iSeq). |
+| `--poly-x [N]` | Trim any homopolymer tail of at least N bp (default 10). |
+| `--quality-trim Q` | Trim 3′ bases with Phred below Q. |
+| `--overlap-len N`, `--overlap-diff N` | Paired-end overlap detection: minimum overlap (default 30) and maximum mismatches (default 5). |
+| `--min-length N`, `--max-length N` | Length limits after trimming (`--min-length` defaults to 20 when processing). |
+| `--min-quality Q` | Discard reads whose mean Phred is below Q. |
+| `--max-n N` | Discard reads with more than N uncalled bases. |
+| `--max-ee E` | Discard reads with more than E expected errors (Σ 10^(−Q/10)). |
+| `--low-complexity [PCT]` | Discard reads in which fewer than PCT % of bases differ from the next one (default 30). |
 
 ---
 
-### Long-Read Options
+## Output files
 
-| Flag | Description |
-|------|-------------|
-| `--long-read` | Force long-read mode. Auto-detected when median read length > 1000 bp or ONT headers (`ch=`, `start_time=`) are present. |
+Written to `--output-dir`:
 
-In long-read mode:
-- Quality thresholds adjusted to ONT ranges (warn < Q10, fail < Q8 vs. Illumina's Q28/Q20)
-- Q10/Q20 stat cards replace Q20/Q30
-- Per-tile quality chart hidden (Illumina-specific)
-- Three additional charts: **Quality vs Length scatter**, **Reads over Time**, **Channel Occupancy**
-- ONT adapters (SQK-LSK, SQK-PCS, SQK-RAD) added to detection
+| File | When | Content |
+|---|---|---|
+| `<sample>_report.html` | always (unless `--no-html`) | Interactive, self-contained report: no network access needed. |
+| `<sample>_report.json` | always (unless `--no-json`) | All metrics, schema version 2. |
+| `<input>_trimmed.fastq.gz` | `--trim` / `--out1` | Processed reads, one file per input (and mate), or the `--out1`/`--out2` paths. |
+| `batch_report.html`, `batch_report.json` | several samples | Overview table with links to each report. |
+| `comparison.html` | `--compare` | All samples overlaid in each chart. |
+| `<run>_summary.tsv` | `--tsv` | One row per file: reads, bases, lengths, N50, GC, quality, Q20/Q30, adapters, duplication, filtered reads, status, flagged modules. |
+| `<run>_mqc.json` | `--multiqc` | MultiQC custom content (General Statistics columns). |
 
----
+`<sample>` is the file name without sequence and compression extensions; a pair uses the common prefix of both
+names (`S1_R1.fq.gz` + `S1_R2.fq.gz` → `S1`).
 
-## Output Files
+### JSON
 
+```jsonc
+{
+  "tool": "BioFastq-A", "version": "2.4.0", "schema_version": 2,
+  "generated": "2026-12-14 21:58:02", "processing_time_seconds": 1.37, "command": "biofastq-a bench_1m.fastq.gz",
+  "files": [{
+    "sample": "bench_1m", "file_path": "bench_1m.fastq.gz", "format": "FASTQ (gzip)", "phred_offset": 33,
+    "status": "fail",
+    "module_status": { "Per-base quality": "pass", "Adapter content": "warn", "Per-sequence GC content": "fail", … },
+    "summary": { "reads": 1000000, "bases": 150000000, "mean_length": 150.0, "median_length": 150,
+                 "n50": 150, "n90": 150, "gc_percent": 51.51, "n_percent": 0.0, "mean_quality": 31.02,
+                 "error_weighted_quality": 28.82, "q20_bases_percent": 100.0, "q30_bases_percent": 62.67,
+                 "adapter_reads_percent": 9.54, "max_adapter_content_percent": 9.52, "duplication_percent": 4.73, … },
+    "before_processing": { … },     // raw statistics, when reads were processed
+    "trimming": { … }, "filtering": { … },
+    "distributions": { … },         // per-position quality and content, length, GC, expected errors, duplication levels, …
+    "adapters": [ … ], "overrepresented_sequences": [ … ], "kmers": [ … ],
+    "header": { … }, "lanes": [ … ], "duplication": { … }
+  }]
+}
 ```
-<stem>_report.html        Self-contained HTML report with interactive charts.
-                           No internet required. Works offline.
-<stem>_report.json        Machine-readable JSON for downstream pipelines.
-<stem>_mqc.json           MultiQC general stats table (with --multiqc).
-<stem>_trimmed.fastq.gz   Adapter-trimmed reads (with --trim).
-comparison.html           Side-by-side comparison of two files (with --compare).
-```
 
-For multiple input files: one report per file + a `batch_report.html` summary.
+Keys from v2.3 (`read_count`, `average_phred_quality`, `gc_content_percent`, `q30_reads_percent`, `n50`, …) are still
+present.
 
 ---
 
-## QC Modules
+## QC modules
 
-### Short-Read (Illumina)
+Each module gets a pass/warn/fail call (FastQC-like thresholds; long-read data uses ONT-appropriate ones).
 
-| Module | Description |
-|--------|-------------|
-| Per-base sequence quality | Mean Phred per position with Q25/Q50/Q75 IQR band and median line. Pass/warn/fail traffic light. |
-| Per-sequence quality distribution | Histogram of mean Phred scores across all reads. |
+| Module | What is measured |
+|---|---|
+| Per-base quality | Mean, median and quartiles of Phred per position. |
+| Per-sequence quality | Histogram of per-read mean quality. |
 | Per-base sequence content | A/C/G/T/N % per position. |
-| Per-sequence GC content | Per-read GC % histogram with theoretical normal distribution overlay. Contamination is visible as a secondary peak. |
-| Per-base N content | N % per position. |
-| Sequence length distribution | Read length histogram with N50 and N90 prominently displayed. |
-| Sequence duplication levels | 9-bin histogram (1×, 2×, 3-4×, 5-9×, 10-49×, 50-99×, 100-499×, 500-999×, ≥1000×) via HyperLogLog — O(1) memory regardless of file size. |
-| Overrepresented sequences | Top sequences by frequency with adapter source identification. Adaptive threshold. |
-| Adapter content | Per-position adapter presence. 7 built-in adapters + custom via `--adapter`. |
-| Per-tile quality | Illumina CASAVA 1.8+ flow cell tile quality. Spot defective tiles visually. |
-| K-mer analysis | Parallel 4-mer counting. Top enriched k-mers ranked by observed/expected ratio. |
+| Per-sequence GC content | Per-read GC histogram against the fitted normal distribution. |
+| N content | % N per position. |
+| Sequence length | Length distribution, N50/N90, median. |
+| Duplication level | Exact duplicate rate for up to 2 M distinct sequences, then a HyperLogLog estimate (≈ 0.8 % error); duplication-level histogram from the first 200 k reads. |
+| Overrepresented sequences | Sequences above max(0.1 %, 99th percentile), with the matching adapter or “No hit”. |
+| Adapter content | Cumulative adapter curve per position, per-adapter counts. |
+| Per-tile quality | Mean quality per Illumina tile relative to the run (CASAVA 1.8+ headers). |
 
-Each module shows a **FastQC-style traffic light** (✓ Pass / ! Warn / ✗ Fail).
+Also reported: Q10/Q20/Q30 base fractions, error-weighted mean quality, the expected-errors distribution,
+5-mer observed/expected enrichment, lanes, index/barcode frequencies, chastity-filtered reads, paired-end insert
+sizes and overlap rate, and for ONT data read length versus quality, reads over time and channel occupancy.
 
-### Long-Read (ONT / PacBio) — additional charts
-
-| Module | Description |
-|--------|-------------|
-| Quality vs Length scatter | Mean Phred vs read length scatter plot. Sampled up to 2000 points. Reveals whether longer reads are lower quality. |
-| Reads over time | Cumulative read output over run duration (5-minute buckets). ONT-only: parsed from `start_time=` in read headers. |
-| Channel occupancy | Distribution of reads across flow cell channels. Reveals clogged or inactive pores. ONT-only: parsed from `ch=` in read headers. |
-
-### Automatic Parameter Suggestions
-
-After every analysis, BioFastq-A inspects its own results and prints actionable recommendations — in the terminal output and as an amber card in the HTML report:
-
-```
-Suggestions:
-  → Consider --poly-g 10  (high G content at 3' end — likely NovaSeq/NextSeq 2-color data)
-  → Consider --trim  (adapter sequences detected in 15.2% of reads)
-  → Consider --cut-right --window-quality 20  (mean quality drops below Q20 at position 145)
-  → Consider --min-quality 20  (mean read quality Q18.4 is below typical threshold)
-```
-
-No other tool does this. BioFastq-A analyzes your data and tells you exactly what to do next.
-
----
-
-## Built-in Adapters
-
-Detected automatically via Aho-Corasick multi-pattern search (single pass, all adapters simultaneously):
+### Built-in adapters
 
 | Name | Sequence |
-|------|----------|
-| TruSeq Read 1 | `AGATCGGAAGAGCACACGTCT` |
-| TruSeq Read 2 | `AGATCGGAAGAGCGTCGTGTA` |
-| Nextera Read 1/2 | `CTGTCTCTTATACACATCT` |
-| Small RNA 3′ | `TGGAATTCTCGGGTGCCAAGG` |
-| Poly-A | `AAAAAAAAAAAAAAAAAAAAAA` |
-| Poly-T | `TTTTTTTTTTTTTTTTTTTTTT` |
+|---|---|
+| Illumina TruSeq Read 1 | `AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC` |
+| Illumina TruSeq Read 2 | `AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT` |
+| Illumina Nextera | `CTGTCTCTTATACACATCT` |
+| Illumina Small RNA 3′ | `TGGAATTCTCGGGTGCCAAGG` |
+| MGI/DNBSEQ Read 1 | `AAGTCGGAGGCCAAGCGGTCTTAGGAAGACAA` |
+| MGI/DNBSEQ Read 2 | `AAGTCGGATCGTAGCCATGTCGTTCTGTGAGCCAAGGAGTTG` |
+| Poly-A / Poly-T | 22 × A / 22 × T |
 | ONT Ligation (SQK-LSK) | `AATGTACTTCGTTCAGTTACGTATTGCT` |
 | ONT PCR (SQK-PCS) | `ACTTGCCTGTCGCTCTATCTTC` |
 | ONT Rapid (SQK-RAD) | `GCTTGGGTGTTTAACCTTTTTTCGCAACGGGT` |
 
-Add custom adapters with `--adapter SEQUENCE` (repeatable, combined with built-ins).
+Illumina and MGI adapters are also trimmed when only their first `--adapter-min-overlap` bases reach the 3′ end.
 
 ---
 
-## HTML Report Features
+## Trimming and filtering
 
-The self-contained HTML report (no CDN, works completely offline) includes:
+All steps run in one pass per read, in this order:
 
-- **Interactive Canvas.js charts** for all QC modules
-- **PNG download button** on every chart — export publication-ready figures
-- **Print / PDF button** in the header — `@media print` CSS optimised for paper
-- **FastQC-style traffic lights** — instant pass/warn/fail overview
-- **Automatic parameter suggestion card** (amber) — actionable recommendations
-- **Stat cards** with colour-coded thresholds (green/yellow/red)
-- **Batch summary** when multiple files are processed
+1. paired-end overlap cut: when the insert is shorter than the read, both mates are cut to the insert size, which
+   removes adapter read-through without needing its sequence;
+2. hard trims (`--trim-front`, `--trim-tail`);
+3. sliding-window quality trims (`--cut-front`, `--cut-right`, `--cut-tail`);
+4. poly-G tail (`--poly-g`);
+5. 3′ per-base quality trim (`--quality-trim`);
+6. adapter clipping (`--trim`), including partial adapters at the 3′ end;
+7. poly-X tail (`--poly-x`);
+8. filters: length, N count, mean quality, expected errors, complexity. In paired-end mode a pair is kept only if
+   both mates pass.
 
----
-
-## Comparison with Other Tools
-
-### vs FastQC
-
-| | BioFastq-A | FastQC |
-|--|-----------|--------|
-| Language | Rust | Java (requires JVM) |
-| Speed | **6.8× faster** | baseline |
-| Parallelism | Full parallel batch fold | Single-threaded per file |
-| Adapter trimming | **Yes** | No |
-| Poly-G/X trimming | **Yes** | No |
-| Sliding window QC | **Yes** | No |
-| Long-read support | **Yes (ONT/PacBio)** | Limited |
-| HyperLogLog dedup | **Yes (O(1) memory)** | No (HashSet — memory grows) |
-| GC distribution overlay | **Yes** | Yes |
-| Per-pos IQR band | **Yes** | Yes |
-| N50 / N90 | **Yes** | No |
-| Interactive TUI | **Yes** | No |
-| Auto-parameter suggestions | **Yes** | No |
-| Side-by-side comparison | **Yes** | No |
-| Chart PNG download | **Yes** | No |
-| MultiQC output | **Yes** | Yes |
-| Offline HTML | **Yes** | Yes |
-
-### vs fastp
-
-| | BioFastq-A | fastp |
-|--|-----------|-------|
-| Language | Rust | C++ |
-| Speed | **2.4× faster** | baseline |
-| Per-tile quality | **Yes** | No |
-| K-mer analysis | **Yes** | No |
-| Overrepresented sequences | **Yes** | No |
-| GC distribution chart | **Yes** | Yes |
-| Duplication histogram | **Yes** | No |
-| N content chart | **Yes** | No |
-| Long-read support | **Yes** | Partial |
-| Interactive TUI | **Yes** | No |
-| N50 / N90 | **Yes** | No |
-| Auto-parameter suggestions | **Yes** | No |
-| Side-by-side comparison | **Yes** | No |
-| HyperLogLog dedup | **Yes** | No |
-| Poly-G trimming | **Yes** | Yes |
-| Sliding window QC | **Yes** | Yes |
-| Paired-end correction | No | **Yes** |
-| UMI support | No | **Yes** |
+When any processing option is given, the report's main statistics describe the processed reads and a
+before/after table shows the raw values, the trimming counts and the reasons reads were filtered.
 
 ---
 
-## Why Is It Fast?
+## Browser version (WebAssembly)
 
-BioFastq-A is architecturally different from its counterparts in ways that matter at scale:
+**<https://diladeniz.github.io/BioFastq-a/>**: drop one or more FASTQ/FASTA files (plain or `.gz`) and get the same
+report as the CLI. Nothing is uploaded; the analysis runs in a Web Worker on your machine.
 
-**Lock-free parallel batch fold** — Every rayon worker thread owns its own `BatchAccum` struct. No shared mutable state, no mutexes, no contention. Workers fold independently and merge at the end. This is the single biggest reason for the speed advantage over fastp.
+The browser build compiles the same analysis core as the CLI. A [parity test](wasm/tests/parity.mjs) run in CI
+checks that both produce identical JSON reports and byte-identical trimmed reads. The page also offers:
 
-**Memory-mapped I/O** — Files are mapped directly into address space with `memmap2`. The OS kernel manages page caching. No `fread()` buffer copies. On sequential reads the kernel prefetches pages automatically.
+- presets and processing options (adapter, poly-G and quality trimming, length / expected-error filters, read limit);
+- a download of the trimmed reads, plus the HTML, JSON, TSV and MultiQC outputs;
+- the equivalent `biofastq-a` command line, to repeat the run on a server;
+- a queue for several files and a combined TSV.
 
-**SIMD acceleration** — `memchr` uses AVX2/SSE4 for newline and byte searching. GC counting uses hand-vectorised loops. This is 8-32× faster than scalar code on modern CPUs.
+On the 1M-read gzip file above, the browser build takes about 3 s for QC and 6 s with trimming (single thread).
+Files are held in memory, so for multi-GB runs prefer the CLI or set *Max reads*. Not available in the browser:
+bzip2/xz/zstd input, paired-end mode and multi-threading.
 
-**HyperLogLog cardinality estimation** — Duplicate rate uses a fixed-size HyperLogLog structure (1% error margin) instead of a growing HashSet. Constant memory regardless of file size, eliminating cache pressure from millions of HashMap insertions.
+Build it yourself:
 
-**Aho-Corasick adapter search** — All adapter sequences are searched in a single pass over each read via a precompiled automaton. No O(adapters × read_length) loop.
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130   # must match wasm/Cargo.toml
+./wasm/build.sh                                    # → docs/pkg/
+cd docs && python3 -m http.server 8080             # open http://localhost:8080
+```
 
-**Zero-cost new features** — GC distribution, N content, duplication histogram, and quality percentiles are computed from data that was *already being collected*. They add zero meaningful overhead.
+The module can also be used directly from JavaScript:
 
-**LTO + codegen-units=1** — Link-time optimisation inlines all library code at compile time. The compiler sees the entire program at once and can make global optimisation decisions impossible in separate compilation.
-
-**Flat-array accumulators** — Per-read statistics (`length_histogram`, `quality_by_length_bin`) use flat contiguous arrays instead of HashMaps. Array indexing eliminates hash computation and pointer-chasing on every read. During Rayon's binary-tree reduce, array merges are simple element-wise additions (O(n) memcpy-speed) versus O(n × hash_time) HashMap insertions.
+```js
+import init, { Analysis } from './pkg/biofastq_a_wasm.js';
+await init();
+const a = new Analysis(bytes, 'S1.fastq.gz', JSON.stringify({ trim: true, polyG: 10, minLength: 30 }));
+const report = a.html();          // also a.json(), a.tsv(), a.multiqc(), a.summary()
+const reads = a.outputGzip(4);    // Uint8Array with the processed reads
+```
 
 ---
 
-## Pipeline Integration
+## Pipeline integration
 
 ### Snakemake
 
 ```python
-rule fastq_qc:
-    input:  "data/{sample}.fastq.gz"
+rule biofastq:
+    input:  r1="data/{s}_R1.fastq.gz", r2="data/{s}_R2.fastq.gz"
     output:
-        html = "qc/{sample}_report.html",
-        json = "qc/{sample}_report.json"
+        r1="trimmed/{s}_R1.fastq.gz", r2="trimmed/{s}_R2.fastq.gz",
+        html="qc/{s}_report.html", json="qc/{s}_report.json"
     threads: 8
     shell:
-        "biofastq-a {input} --headless --threads {threads} --output-dir qc/"
-
-rule fastq_trim:
-    input:  "data/{sample}.fastq.gz"
-    output:
-        trimmed = "trimmed/{sample}_trimmed.fastq.gz",
-        html    = "qc/{sample}_report.html"
-    shell:
-        "biofastq-a {input} --trim --poly-g --cut-right "
-        "--min-quality 20 --headless --output-dir qc/"
-
-rule multiqc:
-    input:  expand("qc/{sample}_mqc.json", sample=SAMPLES)
-    output: "qc/multiqc_report.html"
-    shell:  "multiqc qc/ -o qc/"
+        "biofastq-a {input.r1} --in2 {input.r2} --trim --poly-g --cut-right "
+        "--out1 {output.r1} --out2 {output.r2} -t {threads} -o qc --headless"
 ```
 
 ### Nextflow
 
 ```groovy
-process BIOFASTQA {
-    input:  path fastq
-    output: path "*_report.{html,json}", path "*_mqc.json" optional true
-
+process BIOFASTQ {
+    tag "$id"
+    cpus 8
+    input:  tuple val(id), path(r1), path(r2)
+    output:
+        tuple val(id), path("${id}_R{1,2}.trimmed.fq.gz"), emit: reads
+        path "*_report.{html,json}",                      emit: reports
+        path "*_mqc.json",                                 emit: multiqc
     script:
     """
-    biofastq-a ${fastq} --headless --multiqc --output-dir .
-    """
-}
-
-process BIOFASTQA_TRIM {
-    input:  path fastq
-    output: path "*_trimmed.fastq.gz", path "*_report.html"
-
-    script:
-    """
-    biofastq-a ${fastq} --trim --poly-g --cut-right \\
-        --min-quality 20 --headless --output-dir .
+    biofastq-a $r1 --in2 $r2 --trim --poly-g \\
+        --out1 ${id}_R1.trimmed.fq.gz --out2 ${id}_R2.trimmed.fq.gz \\
+        -t $task.cpus --multiqc --headless
     """
 }
 ```
 
-### MultiQC Integration
-
-`--multiqc` writes `<stem>_mqc.json` — picked up automatically by `multiqc .`
-
-The file populates the **General Statistics** table with:
-Total Reads · % GC · Avg Length · Avg Quality · % Q30 · % Adapter · % Dups · N50
+### MultiQC
 
 ```bash
-for f in data/*.fastq.gz; do
-    biofastq-a "$f" --headless --multiqc --output-dir qc/
-done
-multiqc qc/ -o qc/
+biofastq-a data/*.fastq.gz --headless --multiqc -o qc/
+multiqc qc/
 ```
+
+### Quality gate in CI
+
+```bash
+biofastq-a run/*.fastq.gz --headless --tsv --fail-on fail -o qc/ || echo "QC failed"
+```
+
+Exit status: 0 success · 1 error (unreadable file, invalid option, …) · 2 a module reached the `--fail-on` level ·
+130 cancelled.
 
 ---
 
-## Examples
+## How it works
 
-```bash
-# Basic QC
-biofastq-a sample.fastq
-
-# Full preprocessing pipeline for NovaSeq data
-biofastq-a reads.fastq.gz \
-    --trim \
-    --poly-g \
-    --cut-right --window-quality 20 \
-    --min-quality 20 \
-    --max-n 5 \
-    --output-dir ./qc
-
-# ONT long-read QC
-biofastq-a nanopore.fastq --long-read --headless --output-dir ./qc
-
-# Compare two conditions
-biofastq-a control.fastq treatment.fastq --compare --headless --output-dir ./qc
-
-# Batch process all samples, generate MultiQC-compatible output
-biofastq-a *.fastq.gz --headless --multiqc --output-dir ./qc
-
-# Fast QC (skip heavy modules)
-biofastq-a large_file.fastq.gz --fast --no-html --headless
-
-# Paired-end with adapter trimming
-biofastq-a R1.fastq.gz --in2 R2.fastq.gz \
-    --trim --poly-g --cut-right \
-    --output-dir ./qc
-
-# CI / automated pipeline
-biofastq-a sample.fastq.gz \
-    --headless \
-    --no-html \
-    --multiqc \
-    --output-dir ./reports
-```
+- **One analysis core.** `src/core` analyses a chunk of records and merges chunk results in input order. The
+  native engine runs it in parallel; the WebAssembly build runs the same code sequentially. Tests check that both
+  produce identical statistics and output.
+- **Parallel without reordering.** A reader thread produces batches of records; each batch is split into chunks
+  processed on all cores (rayon). Results, including the gzip-compressed output (written as independent gzip
+  members), are merged in order, so output order and statistics do not depend on the thread count.
+- **Zero-copy input.** Plain FASTQ is memory-mapped and records are byte ranges into the map. Compressed input is
+  streamed through multi-member gzip (zlib-rs), bzip2, xz or zstd decoders, so memory stays bounded for any file
+  size.
+- **Single pass, constant memory.** Duplication uses an exact fingerprint set up to 2 M distinct sequences and then
+  switches to a mergeable HyperLogLog sketch; overrepresented sequences, the duplication-level histogram and the
+  quality-versus-length scatter use bounded samples.
+- **Fast inner loops.** Adapters are matched with one Aho-Corasick automaton for all sequences, line scanning uses
+  SIMD `memchr`, and per-position statistics are flat arrays.
 
 ---
 
-## Scientific Accuracy
+## Development
 
-All calculations follow standard bioinformatics conventions and have been audited:
+```bash
+cargo test                                  # unit, engine and CLI tests
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all
+./wasm/build.sh && node wasm/tests/parity.mjs docs/pkg target/release/biofastq-a test_data/sample.fastq
+```
 
-- **Phred quality**: `raw_byte − 33 = Phred score` (Sanger/Illumina 1.8+ encoding). Mean quality is the arithmetic mean of Phred scores, not the mean of error probabilities.
-- **GC content**: `(G + C) / total_bases × 100` including N bases in the denominator.
-- **N50 / N90**: Reads sorted descending by length; cumulative sum threshold uses `div_ceil` for precision at boundary values.
-- **Duplication rate**: `1 − (HyperLogLog_estimate / total_reads) × 100`. HyperLogLog uses 1% error parameter.
-- **Sliding window QC**: O(n) sliding sum — seed first window, add new base, subtract outgoing base. Scientifically equivalent to Trimmomatic's `SLIDINGWINDOW`.
-- **Poly-G/X trimming**: Scans 3′ end backwards, counts consecutive homopolymer run, cuts if run ≥ min_len.
-- **Per-position percentiles**: Index-based histogram of Phred 0–42; percentile by cumulative threshold.
+The library (`biofastq_a`) can be used from other Rust code:
+
+```rust
+let stats = biofastq_a::engine::analyze_file("reads.fq.gz", &Default::default())?;
+println!("{} reads, Q30 {:.1}%", stats.read_count, stats.q30_pct());
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ---
 

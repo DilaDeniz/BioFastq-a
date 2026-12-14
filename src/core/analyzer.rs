@@ -286,7 +286,7 @@ impl Analyzer {
                 *ex.ont_slots.entry(ts / 300).or_insert(0) += 1;
             }
         }
-        if ctx.long_read && gidx % ctx.qvl_stride.max(1) == 0 {
+        if ctx.long_read && gidx.is_multiple_of(ctx.qvl_stride.max(1)) {
             if let Some(mq) = summary.mean_quality() {
                 ex.qvl.push((gidx, seq.len() as u32, mq));
             }

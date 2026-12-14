@@ -1,0 +1,10 @@
+target
+wasm
+docs
+test_data
+tests
+*.fastq
+*.fastq.gz
+*.fq
+*.fq.gz
+.git

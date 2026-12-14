@@ -69,7 +69,7 @@ fn trimmed_reads_to_stdout() {
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.starts_with('@'));
-    assert!(text.lines().count() % 4 == 0 && text.lines().count() >= 4 * 600);
+    assert!(text.lines().count().is_multiple_of(4) && text.lines().count() >= 4 * 600);
 }
 
 #[test]

@@ -28,7 +28,7 @@ echo "Rust $RUST_VERSION detected."
 echo ""
 echo "Building BioFastq-A (release)..."
 cd "$REPO_ROOT"
-cargo build --release
+cargo build --release --locked
 
 # ── Install ───────────────────────────────────────────────────────────────────
 

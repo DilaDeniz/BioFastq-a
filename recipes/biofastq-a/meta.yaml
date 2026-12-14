@@ -18,21 +18,26 @@ build:
 requirements:
   build:
     - {{ compiler('rust') }}
+    - {{ compiler('c') }}      # bzip2 / xz / zstd decoders are built from C sources
+    - {{ stdlib('c') }}
 
 test:
   commands:
     - biofastq-a --version | grep '{{ version }}'
+    - biofastq-a --help
 
 about:
   home: "https://github.com/DilaDeniz/{{ name }}"
   license: MIT
   license_file: LICENSE
-  summary: "High-performance FASTQ/FASTA quality analysis tool written in Rust."
+  summary: "Fast FASTQ/FASTA quality control, trimming and reporting."
   description: |
-    BioFastq-A is a fast, multi-threaded FASTQ/FASTA quality control tool
-    written in Rust. It produces self-contained HTML reports, JSON output,
-    adapter trimming, duplication estimation, per-tile quality, N50/N90,
-    k-mer analysis, and a real-time terminal UI.
+    BioFastq-A is a fast, multi-threaded FASTQ/FASTA quality control and
+    trimming tool written in Rust. It reads plain, gzip, bzip2, xz and zstd
+    input, computes the FastQC module set plus N50/N90, expected errors,
+    k-mer enrichment, Illumina tile/lane/barcode statistics and paired-end
+    insert sizes, trims adapters, poly-G/X and low-quality bases, and writes
+    self-contained HTML, JSON, TSV and MultiQC reports.
 
 extra:
   additional-platforms:
@@ -40,5 +45,3 @@ extra:
     - osx-arm64
   recipe-maintainers:
     - DilaDeniz
-  skip-lints:
-    - compiler_needs_stdlib_c

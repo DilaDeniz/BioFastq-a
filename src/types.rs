@@ -1022,7 +1022,7 @@ pub fn format_number(n: u64) -> String {
     for (i, &b) in bytes.iter().enumerate() {
         result.push(b as char);
         let remaining = len - i - 1;
-        if remaining > 0 && remaining % 3 == 0 {
+        if remaining > 0 && remaining.is_multiple_of(3) {
             result.push(',');
         }
     }
