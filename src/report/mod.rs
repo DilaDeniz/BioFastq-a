@@ -357,9 +357,11 @@ fn well_covered(f: &FileStats) -> usize {
     f.base_composition.iter().take_while(|c| c.iter().sum::<u64>() >= half.max(1)).count()
 }
 
-/// Suggest trimming / filtering options from raw QC statistics.
+/// Suggest trimming / filtering options from QC statistics.
+///
+/// When the reads were processed, the suggestions are based on the processed
+/// reads, so they name the problems that the options used did not fix.
 pub fn suggest_parameters(f: &FileStats) -> Vec<Suggestion> {
-    let f = f.before_trim.as_deref().unwrap_or(f);
     let mut out = Vec::new();
     if f.read_count == 0 {
         return out;

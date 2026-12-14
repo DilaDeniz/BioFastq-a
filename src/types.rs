@@ -127,6 +127,18 @@ impl Default for FeatureFlags {
     }
 }
 
+/// Validate and normalise a user-supplied adapter sequence (A/C/G/T/N, ≥ 6 bp).
+pub fn parse_adapter(a: &str) -> Result<Vec<u8>, String> {
+    let up = a.trim().to_ascii_uppercase();
+    if up.len() < 6 {
+        return Err(format!("adapter '{a}' is too short (need ≥ 6 bp)"));
+    }
+    if let Some(c) = up.chars().find(|c| !matches!(c, 'A' | 'C' | 'G' | 'T' | 'N')) {
+        return Err(format!("adapter '{a}' contains '{c}'; only A, C, G, T, N are allowed"));
+    }
+    Ok(up.into_bytes())
+}
+
 /// How the quality-score ASCII offset is determined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhredMode {

@@ -3,304 +3,421 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="FASTQ/FASTA quality control and trimming in the browser. The BioFastq-A analysis core compiled to WebAssembly: nothing is uploaded.">
 <link rel="icon" href="data:,">
-<title>BioFastq-A — Browser QC</title>
+<title>BioFastq-A — FASTQ QC in your browser</title>
 <style>
-:root{--bg:#f5f6f7;--card:#fff;--border:#d0d5dd;--accent:#1a5fa8;--text:#1a1f2e;--muted:#5a6370;--green:#1a7a3e;--red:#991b1b;}
-*{box-sizing:border-box;margin:0;padding:0;}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;}
-header{background:var(--accent);color:#fff;padding:18px 40px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;}
-header h1{font-size:1.4rem;font-weight:700;letter-spacing:-.2px;}
-header h1 span{opacity:.75;font-weight:400;}
-.badge{background:rgba(255,255,255,.2);border:1px solid rgba(255,255,255,.3);border-radius:5px;padding:3px 10px;font-size:11px;font-weight:600;}
-main{max-width:900px;margin:0 auto;padding:48px 24px;}
-.hero{text-align:center;margin-bottom:48px;}
-.hero h2{font-size:1.6rem;font-weight:700;margin-bottom:10px;}
-.hero p{color:var(--muted);font-size:1rem;line-height:1.6;max-width:600px;margin:0 auto 24px;}
-.privacy-row{display:flex;justify-content:center;gap:24px;flex-wrap:wrap;margin-bottom:32px;}
-.privacy-item{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--muted);}
-.privacy-item svg{color:var(--green);}
-
-/* Drop zone */
-.drop-zone{border:2px dashed var(--border);border-radius:12px;padding:60px 40px;text-align:center;cursor:pointer;transition:all .2s;background:var(--card);}
-.drop-zone:hover,.drop-zone.drag-over{border-color:var(--accent);background:#eef3fb;}
-.drop-zone input[type=file]{display:none;}
-.drop-icon{font-size:48px;margin-bottom:16px;line-height:1;}
-.drop-zone h3{font-size:1.1rem;font-weight:600;margin-bottom:8px;}
-.drop-zone p{color:var(--muted);font-size:13px;}
-.browse-link{color:var(--accent);font-weight:600;cursor:pointer;text-decoration:underline;}
-
-/* Progress */
-#progress-section{display:none;margin-top:32px;}
-.progress-bar-wrap{background:#e5e9f0;border-radius:6px;height:10px;overflow:hidden;margin-bottom:12px;}
-.progress-bar{height:100%;border-radius:6px;background:var(--accent);transition:width .3s;}
-#status-text{font-size:13px;color:var(--muted);text-align:center;}
-
-/* Result */
-#result-section{display:none;margin-top:32px;}
-.result-actions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-bottom:20px;}
-.btn{display:inline-flex;align-items:center;gap:6px;padding:9px 18px;border-radius:7px;border:1px solid var(--border);background:var(--card);color:var(--text);font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;}
-.btn:hover{background:#eef3fb;border-color:var(--accent);}
-.btn-primary{background:var(--accent);color:#fff;border-color:var(--accent);}
-.btn-primary:hover{background:#145090;}
-.report-frame-wrap{border:1px solid var(--border);border-radius:10px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.06);}
-iframe#report-frame{width:100%;height:80vh;border:none;display:block;}
-
-/* Error */
-#error-section{display:none;margin-top:32px;}
-.error-box{background:#fef2f2;border:1px solid #fca5a5;border-radius:8px;padding:16px;color:var(--red);}
-.error-box strong{display:block;margin-bottom:6px;}
-
-/* Feature table */
-.feature-table-wrap{margin-top:56px;}
-.feature-table-wrap h3{font-size:1rem;font-weight:700;margin-bottom:14px;color:var(--text);}
-table{width:100%;border-collapse:collapse;font-size:13px;}
-th{background:#f0f2f4;text-align:left;padding:9px 12px;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);border:1px solid var(--border);}
-td{padding:9px 12px;border:1px solid var(--border);background:#fff;}
-tr:hover td{background:#f8fafc;}
-.check{color:var(--green);font-weight:700;}
-.cross{color:#d0d5dd;font-weight:700;}
-
-footer{text-align:center;color:var(--muted);font-size:12px;padding:32px 24px;border-top:1px solid var(--border);margin-top:48px;}
-footer a{color:var(--accent);}
+:root{--bg:#f5f6f8;--card:#fff;--border:#d6dbe3;--accent:#1a5fa8;--accent-soft:#eaf1fb;--text:#18202e;--muted:#5b6473;--pass:#1a7a3e;--warn:#a86200;--fail:#b42318;--code:#f0f3f7;color-scheme:light;}
+@media (prefers-color-scheme:dark){:root{--bg:#0f141b;--card:#171e28;--border:#2b3544;--accent:#5b9be6;--accent-soft:#1b2a3d;--text:#e4e9f0;--muted:#97a2b2;--pass:#4fbf7a;--warn:#e6a23c;--fail:#f06a5e;--code:#111821;color-scheme:dark;}}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;font-size:14px;line-height:1.5}
+a{color:var(--accent)}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
+header{background:var(--accent);color:#fff;padding:14px 32px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header h1{font-size:1.25rem;font-weight:700}
+header h1 span{opacity:.75;font-weight:400}
+.badges{display:flex;gap:8px}
+.badge{background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.3);border-radius:5px;padding:2px 9px;font-size:11px;font-weight:600;color:#fff;text-decoration:none}
+main{max-width:1180px;margin:0 auto;padding:32px 24px 0}
+.hero{margin-bottom:24px}
+.hero h2{font-size:1.5rem;margin-bottom:6px}
+.hero p{color:var(--muted);max-width:760px}
+.pills{display:flex;gap:18px;flex-wrap:wrap;margin-top:12px;color:var(--muted);font-size:13px}
+.pills span::before{content:"✓ ";color:var(--pass);font-weight:700}
+.grid{display:grid;grid-template-columns:1.25fr 1fr;gap:20px;align-items:start}
+@media (max-width:860px){.grid{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:18px}
+.card h3{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-bottom:12px}
+.drop{border:2px dashed var(--border);border-radius:10px;padding:44px 24px;text-align:center;cursor:pointer;transition:border-color .15s,background .15s;background:var(--card)}
+.drop:hover,.drop.over{border-color:var(--accent);background:var(--accent-soft)}
+.drop input{display:none}
+.drop h3{font-size:1.05rem;margin:8px 0 4px;color:var(--text);text-transform:none;letter-spacing:0}
+.drop p{color:var(--muted);font-size:13px}
+.drop .icon{font-size:40px;line-height:1}
+.drop-foot{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:10px;font-size:12px;color:var(--muted)}
+.opt-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid var(--border)}
+.opt-row:last-child{border-bottom:0}
+.opt-row label{display:flex;align-items:center;gap:8px;cursor:pointer}
+.opt-row small{color:var(--muted);display:block;font-size:11.5px}
+.opt-row input[type=number]{width:76px;padding:4px 6px;border:1px solid var(--border);border-radius:5px;background:var(--bg);color:var(--text)}
+select{padding:5px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);font-size:13px}
+.modules{display:flex;gap:14px;flex-wrap:wrap;padding-top:8px}
+.modules label{display:flex;gap:5px;align-items:center;font-size:13px;cursor:pointer}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:7px 13px;border-radius:7px;border:1px solid var(--border);background:var(--card);color:var(--text);font-size:12.5px;font-weight:600;cursor:pointer;text-decoration:none;white-space:nowrap}
+.btn:hover{border-color:var(--accent);background:var(--accent-soft)}
+.btn[disabled]{opacity:.45;cursor:not-allowed}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.small{padding:3px 9px;font-size:12px}
+section{margin-top:24px}
+.bar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.bar h2{font-size:1.05rem}
+.bar .actions{display:flex;gap:8px;flex-wrap:wrap}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);padding:8px 10px;border-bottom:1px solid var(--border);background:var(--code)}
+td{padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:middle}
+tr:last-child td{border-bottom:0}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+tr.sel td{background:var(--accent-soft)}
+tbody tr.clickable{cursor:pointer}
+.name{max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.st{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11.5px;font-weight:700;border:1px solid currentColor}
+.st.pass{color:var(--pass)}.st.warn{color:var(--warn)}.st.fail{color:var(--fail)}
+.state{color:var(--muted);font-size:12.5px}
+.state.err{color:var(--fail)}
+.spin{display:inline-block;width:10px;height:10px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite;margin-right:5px;vertical-align:-1px}
+@keyframes spin{to{transform:rotate(360deg)}}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px;margin-bottom:14px}
+.kpi{background:var(--card);border:1px solid var(--border);border-radius:9px;padding:10px 12px}
+.kpi .l{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.kpi .v{font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums}
+.kpi .s{font-size:11.5px;color:var(--muted)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px}
+@media (max-width:860px){.two{grid-template-columns:1fr}}
+.sugg{list-style:none}
+.sugg li{padding:6px 0;border-bottom:1px solid var(--border)}
+.sugg li:last-child{border-bottom:0}
+.sugg code{background:var(--code);padding:1px 6px;border-radius:4px;font-weight:600}
+.sugg span{color:var(--muted);display:block;font-size:12.5px}
+.cmd{display:flex;gap:8px;align-items:flex-start}
+.cmd code{flex:1;background:var(--code);border:1px solid var(--border);border-radius:6px;padding:8px 10px;word-break:break-all}
+.downloads{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.frame{border:1px solid var(--border);border-radius:10px;overflow:hidden;background:#fff}
+iframe{width:100%;height:85vh;border:0;display:block}
+.muted{color:var(--muted)}
+.note{font-size:12px;color:var(--muted);margin-top:8px}
+.err-box{border:1px solid var(--fail);color:var(--fail);border-radius:8px;padding:10px 12px;margin-top:10px}
+.feat td:nth-child(2),.feat td:nth-child(3){text-align:center;font-weight:700}
+.yes{color:var(--pass)}.no{color:var(--muted)}
+footer{text-align:center;color:var(--muted);font-size:12px;padding:32px 24px;margin-top:40px;border-top:1px solid var(--border)}
+[hidden]{display:none!important}
 </style>
 </head>
 <body>
-
 <header>
   <h1>BioFastq-A <span>Quality Analysis</span></h1>
-  <div style="display:flex;gap:8px;align-items:center">
-    <span class="badge">&#9654; WebAssembly</span>
-    <span class="badge">v2.3.1</span>
+  <div class="badges">
+    <span class="badge">WebAssembly</span>
+    <span class="badge" id="ver">v2.4.0</span>
+    <a class="badge" href="https://github.com/DilaDeniz/BioFastq-a">GitHub</a>
   </div>
 </header>
 
 <main>
   <div class="hero">
-    <h2>FASTQ Quality Control — in your browser</h2>
-    <p>Same analysis as the native CLI. No server, no upload, no account. Your sequencing data never leaves your machine.</p>
-    <div class="privacy-row">
-      <div class="privacy-item">
-        <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        100% offline
+    <h2>FASTQ / FASTA quality control and trimming, in your browser</h2>
+    <p>The native BioFastq-A analysis core compiled to WebAssembly: the numbers here match what the command-line tool
+      reports for the same file. Files are read locally and never uploaded.</p>
+    <div class="pills"><span>Runs offline</span><span>Nothing uploaded</span><span>Plain or gzip input</span><span>Same metrics as the CLI</span><span>Trimmed reads download</span></div>
+  </div>
+
+  <div class="grid">
+    <div>
+      <label class="drop" id="drop">
+        <input type="file" id="file-input" multiple accept=".fastq,.fq,.fasta,.fa,.fna,.fas,.gz,.txt">
+        <div class="icon">🧬</div>
+        <h3>Drop FASTQ / FASTA files here</h3>
+        <p>or click to browse. Several files are analysed one after another.</p>
+        <p>.fastq · .fq · .fasta · .fa (plain or .gz)</p>
+      </label>
+      <div class="drop-foot">
+        <span>Files are held in browser memory: for multi-GB runs use the CLI, or set “Max reads”.</span>
+        <button class="btn small" id="example">Try the example file</button>
       </div>
-      <div class="privacy-item">
-        <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 8v4l3 3"/></svg>
-        No data uploaded
+    </div>
+
+    <div class="card">
+      <h3>Processing options</h3>
+      <div class="opt-row">
+        <div>Preset<small>Fills in the options below</small></div>
+        <select id="preset">
+          <option value="qc">QC only (no changes to reads)</option>
+          <option value="illumina">Illumina: clip adapters</option>
+          <option value="twocolor">NovaSeq / NextSeq: adapters + poly-G</option>
+          <option value="strict">Strict: adapters, quality cut, filters</option>
+          <option value="long">Long reads (ONT / PacBio)</option>
+        </select>
       </div>
-      <div class="privacy-item">
-        <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
-        All metrics identical to CLI
+      <div class="opt-row"><label><input type="checkbox" id="o-trim"> Clip adapters <small>--trim</small></label></div>
+      <div class="opt-row"><div>Poly-G tail trimming <small>--poly-g, minimum run length (0 = off)</small></div><input type="number" id="o-polyg" min="0" max="255" value="0"></div>
+      <div class="opt-row"><label><input type="checkbox" id="o-cut"> Sliding-window 3′ cut <small>--cut-right, window 4</small></label><input type="number" id="o-wq" min="0" max="93" value="20" title="--window-quality"></div>
+      <div class="opt-row"><div>Minimum length <small>--min-length (empty = 20 when processing)</small></div><input type="number" id="o-minlen" min="0" placeholder="20"></div>
+      <div class="opt-row"><div>Max expected errors <small>--max-ee (empty = off)</small></div><input type="number" id="o-maxee" min="0" step="0.5"></div>
+      <div class="opt-row"><div>Max reads <small>--max-reads, analyse only the first N (empty = all)</small></div><input type="number" id="o-maxreads" min="1"></div>
+      <div class="modules">
+        <label><input type="checkbox" id="m-kmer" checked> k-mers</label>
+        <label><input type="checkbox" id="m-dup" checked> duplication</label>
+        <label><input type="checkbox" id="m-overrep" checked> overrepresented</label>
+        <label><input type="checkbox" id="m-long"> force long-read</label>
       </div>
     </div>
-    <p style="font-size:12px;color:var(--muted);max-width:600px;margin:0 auto;">Note: very large files (multi-GB) load entirely into browser memory and may be slow or run out of memory. For large datasets, prefer the native CLI.</p>
   </div>
 
-  <!-- Drop zone -->
-  <div class="drop-zone" id="drop-zone" onclick="document.getElementById('file-input').click()">
-    <input type="file" id="file-input" accept=".fastq,.fq,.fastq.gz,.fq.gz,.fasta,.fa">
-    <div class="drop-icon">&#128202;</div>
-    <h3>Drop your FASTQ file here</h3>
-    <p>or <span class="browse-link">browse</span> — .fastq, .fq, .fasta (plain text)</p>
-    <p style="margin-top:8px;font-size:12px;color:#aaa">Compressed (.gz) files are not supported in browser mode — decompress first</p>
-  </div>
-
-  <!-- Progress -->
-  <div id="progress-section">
-    <div class="progress-bar-wrap"><div class="progress-bar" id="progress-bar" style="width:0%"></div></div>
-    <div id="status-text">Loading WebAssembly module…</div>
-  </div>
-
-  <!-- Error -->
-  <div id="error-section">
-    <div class="error-box">
-      <strong>Analysis failed</strong>
-      <span id="error-message"></span>
+  <section id="queue" hidden>
+    <div class="bar">
+      <h2>Files</h2>
+      <div class="actions">
+        <button class="btn" id="dl-tsv" disabled>⇩ Summary TSV (all)</button>
+        <button class="btn" id="clear">Clear</button>
+      </div>
     </div>
-  </div>
-
-  <!-- Result -->
-  <div id="result-section">
-    <div class="result-actions">
-      <button class="btn btn-primary" onclick="saveReport()">&#8595; Save HTML Report</button>
-      <button class="btn" onclick="analyzeAnother()">&#8635; Analyze Another File</button>
-    </div>
-    <div class="report-frame-wrap">
-      <iframe id="report-frame" title="QC Report"></iframe>
-    </div>
-  </div>
-
-  <!-- Feature comparison table -->
-  <div class="feature-table-wrap" id="feature-table">
-    <h3>Native CLI vs Browser (WebAssembly) comparison</h3>
     <table>
-      <thead>
-        <tr><th>Feature</th><th>Native CLI</th><th>Browser (Wasm)</th><th>Notes</th></tr>
-      </thead>
+      <thead><tr><th>File</th><th class="num">Size</th><th>State</th><th class="num">Reads</th><th class="num">Mean Q</th><th class="num">Q30</th><th class="num">GC</th><th class="num">Adapters</th><th class="num">Dup.</th><th>QC</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </section>
+
+  <section id="detail" hidden>
+    <div class="bar"><h2 id="d-title"></h2><span class="muted" id="d-meta"></span></div>
+    <div class="cards" id="d-cards"></div>
+    <div class="two">
+      <div class="card">
+        <h3>Suggested options</h3>
+        <ul class="sugg" id="d-sugg"></ul>
+      </div>
+      <div class="card">
+        <h3>Reproduce with the CLI</h3>
+        <div class="cmd"><code id="d-cmd"></code><button class="btn small" id="copy">Copy</button></div>
+        <div class="downloads" id="d-dl"></div>
+      </div>
+    </div>
+    <div class="frame"><iframe id="report" title="QC report"></iframe></div>
+  </section>
+
+  <section>
+    <div class="bar"><h2>Browser vs command line</h2></div>
+    <table class="feat">
+      <thead><tr><th>Feature</th><th>CLI</th><th>Browser</th><th>Notes</th></tr></thead>
       <tbody>
-        <tr><td>Per-base quality (Q25/Q50/Q75)</td><td class="check">✓</td><td class="check">✓</td><td>Identical metrics</td></tr>
-        <tr><td>Per-read GC distribution</td><td class="check">✓</td><td class="check">✓</td><td>Identical metrics</td></tr>
-        <tr><td>Overrepresented sequence detection</td><td class="check">✓</td><td class="check">✓</td><td>Identical metrics</td></tr>
-        <tr><td>Adapter contamination</td><td class="check">✓</td><td class="check">✓</td><td>Identical metrics</td></tr>
-        <tr><td>K-mer frequency (4-mer)</td><td class="check">✓</td><td class="check">✓</td><td>Identical metrics</td></tr>
-        <tr><td>N50 / N90</td><td class="check">✓</td><td class="check">✓</td><td>Identical metrics</td></tr>
-        <tr><td>Duplication estimate</td><td class="check">✓</td><td class="check">✓</td><td>Sort-dedup instead of HyperLogLog</td></tr>
-        <tr><td>Long-read / ONT mode</td><td class="check">✓</td><td class="check">✓</td><td>Auto-detected from median length</td></tr>
-        <tr><td>Quality-vs-length scatter</td><td class="check">✓</td><td class="check">✓</td><td>Identical metrics</td></tr>
-        <tr><td>HTML + JSON report</td><td class="check">✓</td><td class="check">✓</td><td>Same HTML format, JSON optional</td></tr>
-        <tr><td>Multi-threaded parallel processing</td><td class="check">✓</td><td class="cross">✗</td><td>Wasm: single-threaded — 3–8× slower</td></tr>
-        <tr><td>Memory-mapped I/O (mmap)</td><td class="check">✓</td><td class="cross">✗</td><td>Browsers: File API only</td></tr>
-        <tr><td>Gzip (.fastq.gz) support</td><td class="check">✓</td><td class="cross">✗</td><td>Decompress before drop</td></tr>
-        <tr><td>Adapter trimming output</td><td class="check">✓</td><td class="cross">✗</td><td>QC only in browser mode</td></tr>
-        <tr><td>Paired-end analysis</td><td class="check">✓</td><td class="cross">✗</td><td>Analyze R1 and R2 separately</td></tr>
-        <tr><td>Per-tile Illumina quality</td><td class="check">✓</td><td class="cross">✗</td><td>Requires parsing tile headers (planned)</td></tr>
+        <tr><td>All QC modules (quality, GC, N, length, adapters, k-mers, overrepresented, duplication, tiles, EE)</td><td class="yes">✓</td><td class="yes">✓</td><td>Same code, same numbers</td></tr>
+        <tr><td>Adapter / poly-G / quality trimming and read filters</td><td class="yes">✓</td><td class="yes">✓</td><td>Trimmed reads downloadable as .gz</td></tr>
+        <tr><td>Reports: HTML, JSON, TSV, MultiQC</td><td class="yes">✓</td><td class="yes">✓</td><td>Identical formats</td></tr>
+        <tr><td>gzip input</td><td class="yes">✓</td><td class="yes">✓</td><td></td></tr>
+        <tr><td>bzip2 / xz / zstd input</td><td class="yes">✓</td><td class="no">—</td><td>Decompress first</td></tr>
+        <tr><td>Paired-end mode (insert size, overlap correction)</td><td class="yes">✓</td><td class="no">—</td><td>Analyse R1 and R2 separately here</td></tr>
+        <tr><td>Multi-threading, streaming, files larger than memory</td><td class="yes">✓</td><td class="no">—</td><td>The browser holds the whole file in memory</td></tr>
+        <tr><td>Live terminal UI, batch and comparison reports, <code>--fail-on</code></td><td class="yes">✓</td><td class="no">—</td><td></td></tr>
       </tbody>
     </table>
-    <p style="margin-top:10px;font-size:12px;color:var(--muted)">Speed: the browser Wasm build is 3–8× slower than native because it runs single-threaded and cannot use SIMD beyond 128-bit. A 1 GB file that takes ~3 s natively takes ~10–25 s in the browser — still fast enough to be useful for routine QC.</p>
-  </div>
+  </section>
 </main>
 
 <footer>
-  BioFastq-A v2.3.1 WebAssembly build &mdash;
-  <a href="https://github.com/DilaDeniz/BioFastq-a" target="_blank">GitHub</a> &mdash;
-  MIT License
+  BioFastq-A <span id="ver2">v2.4.0</span> WebAssembly build · <a href="https://github.com/DilaDeniz/BioFastq-a">github.com/DilaDeniz/BioFastq-a</a> · MIT License
 </footer>
 
 <script type="module">
-// Dynamic import: wasm-pack generates pkg/biofastq_a_wasm.js
-let wasmModule = null;
+const $ = (id) => document.getElementById(id);
+const jobs = [];
+let running = false;
+let selected = null;
 
-async function loadWasm() {
-  try {
-    const mod = await import('./pkg/biofastq_a_wasm.js');
-    await mod.default(); // init the wasm module
-    wasmModule = mod;
-    document.getElementById('status-text').textContent = 'WebAssembly module ready. Drop a file to begin.';
-  } catch (e) {
-    showError('Failed to load WebAssembly module: ' + e.message +
-      '. Make sure you ran build.sh and are serving from a local server (e.g. python3 -m http.server).');
-  }
-}
-
-// ---- File handling ----
-
-const dropZone = document.getElementById('drop-zone');
-const fileInput = document.getElementById('file-input');
-
-dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('drag-over'); });
-dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'));
-dropZone.addEventListener('drop', e => {
-  e.preventDefault();
-  dropZone.classList.remove('drag-over');
-  const file = e.dataTransfer.files[0];
-  if (file) handleFile(file);
-});
-fileInput.addEventListener('change', e => {
-  const file = e.target.files[0];
-  if (file) handleFile(file);
-  e.target.value = '';
+// ---------- options ----------
+const PRESETS = {
+  qc:       { trim: false, polyg: 0,  cut: false, wq: 20, minlen: '', maxee: '', long: false },
+  illumina: { trim: true,  polyg: 0,  cut: false, wq: 20, minlen: '', maxee: '', long: false },
+  twocolor: { trim: true,  polyg: 10, cut: false, wq: 20, minlen: '', maxee: '', long: false },
+  strict:   { trim: true,  polyg: 10, cut: true,  wq: 20, minlen: 36, maxee: 2, long: false },
+  long:     { trim: false, polyg: 0,  cut: false, wq: 20, minlen: '', maxee: '', long: true },
+};
+$('preset').addEventListener('change', (e) => {
+  const p = PRESETS[e.target.value];
+  $('o-trim').checked = p.trim; $('o-polyg').value = p.polyg; $('o-cut').checked = p.cut; $('o-wq').value = p.wq;
+  $('o-minlen').value = p.minlen; $('o-maxee').value = p.maxee; $('m-long').checked = p.long;
 });
 
-async function handleFile(file) {
-  hideAll();
-  document.getElementById('progress-section').style.display = 'block';
-  document.getElementById('feature-table').style.display = 'none';
-  setProgress(10, `Reading ${file.name} (${formatSize(file.size)})…`);
+function readOptions() {
+  const o = {};
+  const int = (id) => { const v = $(id).value.trim(); return v === '' ? null : Math.max(0, Math.floor(Number(v))); };
+  if ($('o-trim').checked) o.trim = true;
+  const pg = int('o-polyg'); if (pg) o.polyG = pg;
+  if ($('o-cut').checked) { o.cutRight = true; o.windowQuality = int('o-wq') ?? 20; }
+  const ml = int('o-minlen'); if (ml !== null) o.minLength = ml;
+  const ee = $('o-maxee').value.trim(); if (ee !== '') o.maxEe = Math.max(0, Number(ee));
+  const mr = int('o-maxreads'); if (mr) o.maxReads = mr;
+  if (!$('m-kmer').checked) o.noKmer = true;
+  if (!$('m-dup').checked) o.noDup = true;
+  if (!$('m-overrep').checked) o.noOverrep = true;
+  if ($('m-long').checked) o.longRead = true;
+  return o;
+}
 
-  if (!wasmModule) {
-    setProgress(5, 'Loading WebAssembly module…');
-    await loadWasm();
-  }
-  if (!wasmModule) return; // failed
-
-  setProgress(25, `Parsing ${file.name}…`);
-
-  let data;
+// ---------- input ----------
+const drop = $('drop');
+drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); });
+$('file-input').addEventListener('change', (e) => { addFiles(e.target.files); e.target.value = ''; });
+$('example').addEventListener('click', async () => {
   try {
-    const ab = await file.arrayBuffer();
-    data = new Uint8Array(ab);
-  } catch (e) {
-    showError('Failed to read file: ' + e.message);
-    return;
-  }
+    const r = await fetch('./example/sample.fastq.gz');
+    if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
+    addFiles([new File([await r.blob()], 'sample.fastq.gz')]);
+  } catch (e) { alert('Could not load the example file: ' + e.message); }
+});
 
-  setProgress(40, 'Running quality analysis…');
-
-  // Run analysis (synchronous Wasm call — may block UI briefly for large files)
-  let html;
-  const t0 = performance.now();
-  try {
-    const timestamp = new Date().toLocaleString();
-    // Run in next microtask so UI can update
-    await new Promise(resolve => setTimeout(resolve, 0));
-    html = wasmModule.analyze(data, file.name, timestamp, 0);
-  } catch (e) {
-    showError('Analysis error: ' + e.message);
-    return;
-  }
-  const elapsed = performance.now() - t0;
-
-  // Re-inject elapsed time into the HTML (it was 0 when passed)
-  html = html.replace('Analysis time: 0.0s', `Analysis time: ${(elapsed/1000).toFixed(1)}s`);
-
-  setProgress(90, 'Rendering report…');
-
-  // Show result in iframe
-  const frame = document.getElementById('report-frame');
-  frame.srcdoc = html;
-
-  // Store for download
-  window._lastReportHtml = html;
-  window._lastReportFilename = file.name.replace(/\.(fastq|fq|fasta|fa)(\.gz)?$/i, '') + '_report.html';
-
-  setProgress(100, 'Done!');
-  await new Promise(r => setTimeout(r, 300));
-
-  document.getElementById('progress-section').style.display = 'none';
-  document.getElementById('result-section').style.display = 'block';
+function addFiles(list) {
+  const options = readOptions();
+  for (const file of list) jobs.push({ id: jobs.length, file, options, state: 'queued' });
+  render();
+  pump();
 }
 
-function setProgress(pct, text) {
-  document.getElementById('progress-bar').style.width = pct + '%';
-  document.getElementById('status-text').textContent = text;
+// ---------- worker queue ----------
+async function pump() {
+  if (running) return;
+  const job = jobs.find((j) => j.state === 'queued');
+  if (!job) return;
+  running = true;
+  try { await runJob(job); } finally { running = false; pump(); }
 }
 
-function showError(msg) {
-  hideAll();
-  document.getElementById('error-section').style.display = 'block';
-  document.getElementById('error-message').textContent = msg;
-  document.getElementById('feature-table').style.display = 'block';
-}
-
-function hideAll() {
-  ['progress-section','result-section','error-section'].forEach(id => {
-    document.getElementById(id).style.display = 'none';
+function runJob(job) {
+  return new Promise((resolve) => {
+    let w;
+    const fail = (msg) => { job.state = 'error'; job.error = msg; render(); resolve(); };
+    try { w = new Worker('./worker.js', { type: 'module' }); }
+    catch (e) { return fail('Cannot start a module worker in this browser: ' + e.message); }
+    const t0 = performance.now();
+    job.state = 'starting';
+    const tick = setInterval(() => { job.wall = performance.now() - t0; render(); }, 500);
+    const done = () => { clearInterval(tick); w.terminate(); };
+    w.onmessage = (e) => {
+      const m = e.data;
+      if (m.stage) { job.state = m.stage; render(); return; }
+      done();
+      if (!m.ok) return fail(m.error);
+      job.state = 'done';
+      job.result = m;
+      try { const v = JSON.parse(m.json).version; $('ver').textContent = $('ver2').textContent = 'v' + v; } catch (_) {}
+      if (selected === null) select(job.id);
+      render();
+      resolve();
+    };
+    w.onerror = (e) => {
+      done();
+      fail((e.message || 'The analysis worker failed') +
+        (location.protocol === 'file:' ? ' (open the page over http(s), e.g. python3 -m http.server)' : ''));
+    };
+    render();
+    w.postMessage({ id: job.id, file: job.file, options: job.options });
   });
 }
 
-window.saveReport = function() {
-  if (!window._lastReportHtml) return;
-  const a = document.createElement('a');
-  a.download = window._lastReportFilename || 'biofastq_report.html';
-  a.href = 'data:text/html;charset=utf-8,' + encodeURIComponent(window._lastReportHtml);
-  a.click();
-};
+// ---------- rendering ----------
+const fmtInt = (n) => (n ?? 0).toLocaleString('en-US');
+const fmtPct = (n) => (n === null || n === undefined ? '—' : n.toFixed(1) + '%');
+function fmtSize(b) {
+  if (b >= 1e9) return (b / 1e9).toFixed(2) + ' GB';
+  if (b >= 1e6) return (b / 1e6).toFixed(1) + ' MB';
+  if (b >= 1e3) return (b / 1e3).toFixed(0) + ' KB';
+  return b + ' B';
+}
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') e.className = v; else if (k === 'text') e.textContent = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+  }
+  for (const k of kids) e.append(k);
+  return e;
+}
+const statusBadge = (s) => s ? el('span', { class: 'st ' + s, text: s.toUpperCase() }) : el('span', { class: 'muted', text: '—' });
 
-window.analyzeAnother = function() {
-  hideAll();
-  document.getElementById('feature-table').style.display = 'block';
-  window._lastReportHtml = null;
-};
-
-function formatSize(bytes) {
-  if (bytes >= 1e9) return (bytes/1e9).toFixed(1) + ' GB';
-  if (bytes >= 1e6) return (bytes/1e6).toFixed(1) + ' MB';
-  if (bytes >= 1e3) return (bytes/1e3).toFixed(0) + ' KB';
-  return bytes + ' B';
+function render() {
+  $('queue').hidden = jobs.length === 0;
+  const rows = $('rows');
+  rows.replaceChildren();
+  for (const j of jobs) {
+    const s = j.result && j.result.summary.summary;
+    const stateCell = el('td', { class: 'state' + (j.state === 'error' ? ' err' : '') });
+    if (j.state === 'done') stateCell.textContent = 'done · ' + (j.result.elapsedMs / 1000).toFixed(2) + ' s';
+    else if (j.state === 'error') stateCell.textContent = j.error;
+    else if (j.state === 'queued') stateCell.textContent = 'queued';
+    else { stateCell.append(el('span', { class: 'spin' }), j.state + '…' + (j.wall ? ' ' + (j.wall / 1000).toFixed(0) + ' s' : '')); }
+    const tr = el('tr', { class: (j.id === selected ? 'sel ' : '') + (j.result ? 'clickable' : '') },
+      el('td', { class: 'name', title: j.file.name, text: j.file.name }),
+      el('td', { class: 'num', text: fmtSize(j.file.size) }),
+      stateCell,
+      el('td', { class: 'num', text: s ? fmtInt(s.reads) : '' }),
+      el('td', { class: 'num', text: s ? s.mean_quality.toFixed(1) : '' }),
+      el('td', { class: 'num', text: s ? fmtPct(s.q30_bases_percent) : '' }),
+      el('td', { class: 'num', text: s ? fmtPct(s.gc_percent) : '' }),
+      el('td', { class: 'num', text: s ? fmtPct(s.adapter_reads_percent) : '' }),
+      el('td', { class: 'num', text: s ? fmtPct(s.duplication_percent) : '' }),
+      el('td', {}, j.result ? statusBadge(j.result.summary.status) : ''),
+    );
+    if (j.result) tr.addEventListener('click', () => select(j.id));
+    rows.append(tr);
+  }
+  $('dl-tsv').disabled = !jobs.some((j) => j.result);
 }
 
-// Start loading Wasm eagerly
-loadWasm();
+function download(name, data, type) {
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  const a = el('a', { href: url, download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+function kpi(label, value, sub) {
+  return el('div', { class: 'kpi' }, el('div', { class: 'l', text: label }), el('div', { class: 'v', text: value }), el('div', { class: 's', text: sub || '' }));
+}
+
+function select(id) {
+  selected = id;
+  const j = jobs[id];
+  const r = j.result;
+  const S = r.summary, s = S.summary;
+  $('detail').hidden = false;
+  $('d-title').replaceChildren(r.sample + ' ', statusBadge(S.status));
+  $('d-meta').textContent = S.format + ' · ' + (r.elapsedMs / 1000).toFixed(2) + ' s';
+
+  const cards = [
+    kpi('Reads', fmtInt(s.reads), fmtInt(s.bases) + ' bases'),
+    kpi('Length', s.mean_length.toFixed(1), 'mean · ' + s.min_length + '–' + s.max_length + ' · N50 ' + s.n50),
+    kpi('Mean quality', 'Q' + s.mean_quality.toFixed(1), s.error_weighted_quality ? 'error-weighted Q' + s.error_weighted_quality.toFixed(1) : ''),
+    kpi('≥ Q30 bases', fmtPct(s.q30_bases_percent), '≥ Q20 ' + fmtPct(s.q20_bases_percent)),
+    kpi('GC', fmtPct(s.gc_percent), 'N ' + s.n_percent.toFixed(3) + '%'),
+    kpi('Adapters', fmtPct(s.adapter_reads_percent), 'of reads · max ' + fmtPct(s.max_adapter_content_percent) + ' at a position'),
+    kpi('Duplication', fmtPct(s.duplication_percent), ''),
+  ];
+  if (S.processing) {
+    const p = S.processing;
+    cards.push(kpi('Processing', fmtPct(100 * p.reads_out / Math.max(1, p.reads_in)) + ' kept', fmtInt(p.reads_in) + ' → ' + fmtInt(p.reads_out) + ' reads'));
+  }
+  $('d-cards').replaceChildren(...cards);
+
+  const sugg = $('d-sugg');
+  sugg.replaceChildren();
+  if (!S.suggestions.length) sugg.append(el('li', { class: 'muted', text: 'Nothing to suggest: no adapter, poly-G, quality or length issue that trimming would fix.' }));
+  for (const g of S.suggestions) sugg.append(el('li', {}, el('code', { text: g.option }), el('span', { text: g.reason })));
+
+  $('d-cmd').textContent = r.command;
+  const base = r.sample;
+  const dl = $('d-dl');
+  dl.replaceChildren(
+    el('button', { class: 'btn primary', text: '⇩ HTML report', onclick: () => download(base + '_report.html', r.html, 'text/html') }),
+    el('button', { class: 'btn', text: '⇩ JSON', onclick: () => download(base + '_report.json', r.json, 'application/json') }),
+    el('button', { class: 'btn', text: '⇩ TSV', onclick: () => download(base + '_summary.tsv', r.tsv, 'text/tab-separated-values') }),
+    el('button', { class: 'btn', text: '⇩ MultiQC', onclick: () => download(base + '_mqc.json', r.multiqc, 'application/json') }),
+  );
+  if (r.output) dl.append(el('button', { class: 'btn primary', text: '⇩ Trimmed reads (' + fmtSize(r.output.byteLength) + ')', onclick: () => download(r.outputName, r.output, 'application/gzip') }));
+  $('report').srcdoc = r.html;
+  render();
+}
+
+$('copy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($('d-cmd').textContent); $('copy').textContent = 'Copied'; setTimeout(() => ($('copy').textContent = 'Copy'), 1500); } catch (_) {}
+});
+$('dl-tsv').addEventListener('click', () => {
+  const done = jobs.filter((j) => j.result);
+  const [header] = done[0].result.tsv.split('\n');
+  const body = done.map((j) => j.result.tsv.split('\n').slice(1).filter(Boolean).join('\n')).join('\n');
+  download('biofastq_summary.tsv', header + '\n' + body + '\n', 'text/tab-separated-values');
+});
+$('clear').addEventListener('click', () => {
+  if (running) return alert('Wait for the running analysis to finish.');
+  jobs.length = 0; selected = null; $('detail').hidden = true; $('report').srcdoc = ''; render();
+});
 </script>
 </body>
 </html>

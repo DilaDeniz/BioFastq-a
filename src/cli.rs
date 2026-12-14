@@ -232,14 +232,7 @@ impl Cli {
     pub fn process_config(&self) -> Result<ProcessConfig, String> {
         let mut adapters = Vec::new();
         for a in &self.adapter {
-            let up = a.trim().to_ascii_uppercase();
-            if up.len() < 6 {
-                return Err(format!("--adapter '{a}' is too short (need ≥ 6 bp)"));
-            }
-            if let Some(c) = up.chars().find(|c| !matches!(c, 'A' | 'C' | 'G' | 'T' | 'N')) {
-                return Err(format!("--adapter '{a}' contains '{c}'; only A, C, G, T, N are allowed"));
-            }
-            adapters.push(up.into_bytes());
+            adapters.push(biofastq_a::types::parse_adapter(a).map_err(|e| format!("--{e}"))?);
         }
         if let Some(p) = self.low_complexity {
             if !(0.0..=100.0).contains(&p) {

@@ -395,3 +395,63 @@ fn duplication_and_overrepresentation() {
     assert_eq!(s.overrepresented_sequences[0].count, 250);
     assert!((s.dup_level_histogram.iter().sum::<f64>() - 100.0).abs() < 1e-6);
 }
+
+#[test]
+fn in_memory_core_matches_parallel_engine() {
+    // The WebAssembly build uses `core::analyze_bytes`; it must agree with the engine.
+    let d = tmp();
+    let gz = d.path().join("s.fq.gz");
+    gzip_to(SAMPLE, &gz);
+    for path in [SAMPLE, gz.to_str().unwrap()] {
+        let engine = analyze_file(path, &ProcessConfig::default()).unwrap();
+        let mem =
+            biofastq_a::core::analyze_bytes(&std::fs::read(path).unwrap(), path, &ProcessConfig::default()).unwrap();
+        assert_core_eq(&engine, &mem);
+        assert_eq!(engine.module_status, mem.module_status);
+        assert_eq!(engine.input_format, mem.input_format);
+        assert_eq!(engine.dup_level_histogram, mem.dup_level_histogram);
+    }
+}
+
+#[test]
+fn in_memory_processing_matches_engine_output() {
+    let d = tmp();
+    let out = d.path().join("out.fastq.gz");
+    let cfg = ProcessConfig {
+        trim_output: true,
+        trim_adapters: true,
+        poly_g_min_len: 10,
+        cut_right_window: 4,
+        cut_right_qual: 20,
+        out1: Some(out.to_str().unwrap().to_string()),
+        ..Default::default()
+    };
+    let engine = analyze_file(SAMPLE, &cfg).unwrap();
+    let (mem, output) = biofastq_a::core::process_bytes(&std::fs::read(SAMPLE).unwrap(), SAMPLE, &cfg, true).unwrap();
+    assert_core_eq(&engine, &mem);
+    assert_core_eq(engine.before_trim.as_deref().unwrap(), mem.before_trim.as_deref().unwrap());
+    assert_eq!(engine.trim.adapter_trimmed, mem.trim.adapter_trimmed);
+
+    let mut on_disk = Vec::new();
+    flate2::read::MultiGzDecoder::new(std::fs::File::open(&out).unwrap()).read_to_end(&mut on_disk).unwrap();
+    assert_eq!(output.expect("output collected"), on_disk, "browser and CLI must write identical reads");
+}
+
+#[test]
+fn suggestions_describe_what_processing_left_unfixed() {
+    use biofastq_a::report::suggest_parameters;
+    let raw = analyze_file(SAMPLE, &ProcessConfig::default()).unwrap();
+    let before: Vec<String> = suggest_parameters(&raw).into_iter().map(|s| s.option).collect();
+    assert!(before.iter().any(|o| o == "--trim"), "raw sample has adapters: {before:?}");
+
+    let d = tmp();
+    let cfg = ProcessConfig {
+        trim_output: true,
+        trim_adapters: true,
+        out1: Some(d.path().join("o.fq.gz").to_str().unwrap().to_string()),
+        ..Default::default()
+    };
+    let trimmed = analyze_file(SAMPLE, &cfg).unwrap();
+    let after: Vec<String> = suggest_parameters(&trimmed).into_iter().map(|s| s.option).collect();
+    assert!(!after.iter().any(|o| o == "--trim"), "adapters were clipped: {after:?}");
+}
