@@ -1,25 +1,66 @@
 [package]
 name = "biofastq-a"
-version = "2.3.1"
+version = "2.4.0"
 edition = "2021"
-description = "BioFastq-A - High-performance FASTQ/FASTA quality analysis with HTML reports"
+rust-version = "1.86"
+description = "BioFastq-A - High-performance FASTQ/FASTA quality control, trimming and reporting"
 license = "MIT"
+repository = "https://github.com/DilaDeniz/BioFastq-a"
+homepage = "https://diladeniz.github.io/BioFastq-a/"
+readme = "README.md"
+keywords = ["bioinformatics", "fastq", "quality-control", "sequencing", "ngs"]
+categories = ["science", "command-line-utilities"]
+exclude = ["docs/*", "test_data/*", "logo.png", "wasm/*", "benchmark.sh"]
+
+[lib]
+name = "biofastq_a"
+path = "src/lib.rs"
+
+[[bin]]
+name = "biofastq-a"
+path = "src/main.rs"
+required-features = ["native"]
+
+[features]
+default = ["native"]
+# Everything needed by the command-line tool: multi-threading, mmap / streaming
+# readers, the terminal UI and the argument parser. The analysis core and the
+# report generators compile without it (used by the WebAssembly build in wasm/).
+native = [
+    "dep:rayon",
+    "dep:bzip2",
+    "dep:liblzma",
+    "dep:zstd",
+    "dep:memmap2",
+    "dep:crossbeam-channel",
+    "dep:ratatui",
+    "dep:crossterm",
+    "dep:clap",
+    "dep:clap_complete",
+    "dep:chrono",
+]
 
 [dependencies]
-needletail = "0.7"
-rayon = "1.10"
-ratatui = "0.30"
-crossterm = "0.28"
+# --- platform-neutral analysis core ---
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-chrono = "0.4"
-flate2 = { version = "1", features = ["zlib-rs"], default-features = false }  # gzip writer for trimmed output (zlib-rs backend: much faster than miniz_oxide)
-hyperloglog = "1.0.3"             # accurate dup estimation without full HashSet
-aho-corasick = "1"                # multi-pattern adapter matching
-xxhash-rust = { version = "0.8", features = ["xxh3"] }  # fast non-crypto hash
-memchr = "2"                      # SIMD-accelerated byte searching
-memmap2 = "0.9"                   # memory-mapped file I/O
-crossbeam-channel = "0.5"         # lock-free MPSC channel for I/O+compute pipeline
+aho-corasick = "1"                                     # multi-pattern adapter matching
+xxhash-rust = { version = "0.8", features = ["xxh3"] } # fast non-crypto hash (duplication fingerprints)
+memchr = "2"                                           # SIMD line scanning
+flate2 = { version = "1", features = ["zlib-rs"], default-features = false } # gzip (zlib-rs: pure Rust, fast)
+
+# --- native-only ---
+rayon = { version = "1.10", optional = true }
+bzip2 = { version = "0.4", optional = true }           # .bz2 input
+liblzma = { version = "0.3", optional = true }         # .xz input
+zstd = { version = "0.13", optional = true }           # .zst input
+memmap2 = { version = "0.9", optional = true }         # zero-copy plain FASTQ
+crossbeam-channel = { version = "0.5", optional = true }
+ratatui = { version = "0.30", optional = true }
+crossterm = { version = "0.28", optional = true }
+clap = { version = "4.5", features = ["derive", "wrap_help"], optional = true }
+clap_complete = { version = "4.5", optional = true }
+chrono = { version = "0.4", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -29,3 +70,4 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"

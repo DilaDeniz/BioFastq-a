@@ -1,508 +1,428 @@
-mod analysis;
-mod report;
+mod cli;
 mod tui;
-mod types;
 
-use std::io::{stdout, IsTerminal};
+use std::io::{stderr, stdout, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode};
+use clap::{CommandFactory, Parser};
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
 
-use types::{format_number, FeatureFlags, ProcessConfig, ProcessingStatus, SharedState};
+use biofastq_a::engine::{run_pair, run_single, LogFn, Monitor};
+use biofastq_a::report::{self, html::BatchEntry, ReportMeta};
+use biofastq_a::types::{
+    format_bases, format_number, FileStats, LogLevel, ProcessConfig, ProcessingStatus, QcStatus, SharedState,
+};
 
-// ---------------------------------------------------------------------------
-// CLI
-// ---------------------------------------------------------------------------
+use cli::{Cli, FailOn};
 
-fn print_help() {
-    eprintln!(
-        r#"
-BioFastq-A {} — High-performance FASTQ/FASTA quality analysis
-
-USAGE:
-  biofastq-a [OPTIONS] <file> [<file2> ...]
-
-ARGUMENTS:
-  <file>              FASTQ or FASTA file(s) to analyse.
-                      Gzipped (.gz) files are handled automatically.
-
-OPTIONS:
-  --headless          Run without interactive TUI (for scripts / CI)
-  --output-dir <dir>  Directory for reports and trimmed output
-                      (default: current directory)
-  --trim              Trim adapter sequences and write cleaned reads to
-                      <stem>_trimmed.fastq.gz alongside the reports
-  --min-length <N>    Discard trimmed reads shorter than N bp (default: 20)
-  --adapter <seq>     Additional adapter sequence to screen/trim (repeatable)
-  --quality-trim <Q>  Trim 3' bases with Phred quality below Q (default: off)
-  --in2 <file>        R2 file for paired-end mode (R1 is the positional argument)
-  --threads <N>       Number of CPU threads (default: all cores)
-  --strict            Abort on first malformed record (default: skip and warn)
-  --version, -V       Print version and exit
-  --help, -h          Show this help message
-
-QC MODULE TOGGLES:
-  --no-kmer           Skip k-mer frequency analysis (faster, less memory)
-  --no-duplication    Skip duplicate read estimation (faster, less memory)
-  --no-per-tile       Skip per-tile quality analysis (non-Illumina data)
-  --no-overrep        Skip overrepresented sequence detection
-  --no-adapter        Skip adapter content analysis
-  --fast              Quick mode: disables kmer, duplication, per-tile, overrep
-
-OUTPUT OPTIONS:
-  --long-read         Force long-read mode (ONT / PacBio). Auto-detected when
-                      read headers contain ch= + start_time= (ONT) or when
-                      median read length of first 1000 reads exceeds 1000 bp.
-  --compare           After processing two input files, write a side-by-side
-                      comparison.html report in the output directory.
-                      Usage: biofastq-a sample1.fastq sample2.fastq --compare
-  --no-html           Skip HTML report generation
-  --no-json           Skip JSON report generation
-  --multiqc           Write a MultiQC-compatible <stem>_mqc.json file
-                      (drop it next to multiqc_data/ and run multiqc .)
-
-TRIMMING OPTIONS:
-  --poly-g [N]        Trim poly-G tails >= N bp (default N=10). Essential for
-                      NextSeq/NovaSeq 2-color chemistry data
-  --poly-x [N]        Trim any homopolymer tail >= N bp (default N=10)
-  --cut-right         Sliding window 5'->3': cut from first window with mean
-                      quality < threshold to read end (like Trimmomatic SLIDINGWINDOW)
-  --cut-front         Sliding window: trim low-quality bases from 5' end
-  --cut-tail          Sliding window: trim low-quality bases from 3' end
-  --window-size N     Window size for sliding window trims (default: 4)
-  --window-quality N  Phred quality threshold for sliding window trims (default: 20)
-  --trim-front N      Hard-trim N bases from every read's 5' end
-  --trim-tail N       Hard-trim N bases from every read's 3' end
-
-FILTERING OPTIONS:
-  --min-quality Q     Discard reads with mean Phred quality < Q (post-trim)
-  --max-n N           Discard reads with more than N uncalled (N) bases
-
-OUTPUT FILES:
-  <stem>_report.html      Self-contained HTML report with interactive charts
-  <stem>_report.json      Machine-readable JSON report
-  <stem>_trimmed.fastq.gz Adapter-trimmed reads (when --trim is used)
-
-EXAMPLES:
-  biofastq-a sample.fastq
-  biofastq-a reads.fastq.gz --trim --output-dir ./qc
-  biofastq-a *.fastq.gz --headless --output-dir ./reports
-  biofastq-a reads.fastq.gz --fast --no-html
-  biofastq-a reads.fasta --no-per-tile --no-kmer
-"#,
-        env!("CARGO_PKG_VERSION")
-    );
+/// One unit of work: a single-end file or a read pair.
+#[derive(Clone, Debug)]
+enum Job {
+    Single(String),
+    Pair(String, String),
 }
 
-struct CliConfig {
-    input_files: Vec<String>,
-    headless: bool,
-    output_dir: String,
-    trim: bool,
-    min_length: u64,
-    custom_adapters: Vec<Vec<u8>>,
-    quality_trim: u8,
-    strict: bool,
-    threads: Option<usize>,
-    paired_r2: Option<String>,
-    // Feature flags
-    no_kmer: bool,
-    no_duplication: bool,
-    no_per_tile: bool,
-    no_overrep: bool,
-    no_adapter: bool,
-    no_html: bool,
-    no_json: bool,
-    fast: bool,
-    multiqc: bool,
-    long_read: bool,
-    // New trimming/filtering options
-    poly_g: bool,
-    poly_g_min: u8,
-    poly_x: bool,
-    poly_x_min: u8,
-    cut_right: bool,
-    cut_front: bool,
-    cut_tail: bool,
-    window_size: u8,
-    window_qual: u8,
-    trim_front: u16,
-    trim_tail: u16,
-    min_quality: u8,
-    max_n: Option<u32>,
-    // Comparison report
-    compare: bool,
-}
-
-fn parse_args() -> Result<CliConfig, String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        print_help();
-        std::process::exit(0);
-    }
-
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("biofastq-a {}", env!("CARGO_PKG_VERSION"));
-        std::process::exit(0);
-    }
-
-    let mut input_files = Vec::new();
-    let mut headless = false;
-    let mut output_dir = ".".to_string();
-    let mut trim = false;
-    let mut min_length: u64 = 20;
-    let mut custom_adapters: Vec<Vec<u8>> = Vec::new();
-    let mut quality_trim: u8 = 0;
-    let mut strict = false;
-    let mut threads: Option<usize> = None;
-    let mut paired_r2: Option<String> = None;
-    let mut no_kmer = false;
-    let mut no_duplication = false;
-    let mut no_per_tile = false;
-    let mut no_overrep = false;
-    let mut no_adapter = false;
-    let mut no_html = false;
-    let mut no_json = false;
-    let mut fast = false;
-    let mut multiqc = false;
-    let mut long_read = false;
-    let mut poly_g = false;
-    let mut poly_g_min: u8 = 0;
-    let mut poly_x = false;
-    let mut poly_x_min: u8 = 0;
-    let mut cut_right = false;
-    let mut cut_front = false;
-    let mut cut_tail = false;
-    let mut window_size: u8 = 4;
-    let mut window_qual: u8 = 20;
-    let mut trim_front: u16 = 0;
-    let mut trim_tail: u16 = 0;
-    let mut min_quality: u8 = 0;
-    let mut max_n: Option<u32> = None;
-    let mut compare = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "--headless" => headless = true,
-            "--trim" => trim = true,
-            "--output-dir" => {
-                i += 1;
-                if i >= args.len() {
-                    return Err("--output-dir requires a value".into());
-                }
-                output_dir = args[i].clone();
-            }
-            "--min-length" => {
-                i += 1;
-                if i >= args.len() {
-                    return Err("--min-length requires a value".into());
-                }
-                min_length = args[i]
-                    .parse()
-                    .map_err(|_| format!("--min-length must be an integer, got '{}'", args[i]))?;
-            }
-            "--adapter" => {
-                i += 1;
-                if i >= args.len() {
-                    return Err("--adapter requires a sequence value".into());
-                }
-                custom_adapters.push(args[i].to_uppercase().into_bytes());
-            }
-            "--quality-trim" => {
-                i += 1;
-                if i >= args.len() {
-                    return Err("--quality-trim requires a Phred value".into());
-                }
-                quality_trim = args[i]
-                    .parse()
-                    .map_err(|_| format!("--quality-trim must be 0-42, got '{}'", args[i]))?;
-            }
-            "--strict" => strict = true,
-            "--poly-g" => {
-                poly_g = true;
-                if i + 1 < args.len() {
-                    if let Ok(n) = args[i + 1].parse::<u8>() {
-                        poly_g_min = n; i += 1;
-                    }
-                }
-                if poly_g_min == 0 { poly_g_min = 10; }
-            }
-            "--poly-x" => {
-                poly_x = true;
-                if i + 1 < args.len() {
-                    if let Ok(n) = args[i + 1].parse::<u8>() {
-                        poly_x_min = n; i += 1;
-                    }
-                }
-                if poly_x_min == 0 { poly_x_min = 10; }
-            }
-            "--cut-right" => cut_right = true,
-            "--cut-front" => cut_front = true,
-            "--cut-tail"  => cut_tail = true,
-            "--window-size" => {
-                i += 1;
-                if i >= args.len() { return Err("--window-size requires a value".into()); }
-                window_size = args[i].parse::<u8>()
-                    .map_err(|_| format!("--window-size must be 1-50, got '{}'", args[i]))?;
-            }
-            "--window-quality" => {
-                i += 1;
-                if i >= args.len() { return Err("--window-quality requires a value".into()); }
-                window_qual = args[i].parse::<u8>()
-                    .map_err(|_| format!("--window-quality must be 0-42, got '{}'", args[i]))?;
-            }
-            "--trim-front" => {
-                i += 1;
-                if i >= args.len() { return Err("--trim-front requires a value".into()); }
-                trim_front = args[i].parse::<u16>()
-                    .map_err(|_| format!("--trim-front must be an integer, got '{}'", args[i]))?;
-            }
-            "--trim-tail" => {
-                i += 1;
-                if i >= args.len() { return Err("--trim-tail requires a value".into()); }
-                trim_tail = args[i].parse::<u16>()
-                    .map_err(|_| format!("--trim-tail must be an integer, got '{}'", args[i]))?;
-            }
-            "--min-quality" => {
-                i += 1;
-                if i >= args.len() { return Err("--min-quality requires a value".into()); }
-                min_quality = args[i].parse::<u8>()
-                    .map_err(|_| format!("--min-quality must be 0-42, got '{}'", args[i]))?;
-            }
-            "--max-n" => {
-                i += 1;
-                if i >= args.len() { return Err("--max-n requires a value".into()); }
-                max_n = Some(args[i].parse::<u32>()
-                    .map_err(|_| format!("--max-n must be a non-negative integer, got '{}'", args[i]))?);
-            }
-            "--no-kmer" => no_kmer = true,
-            "--no-duplication" => no_duplication = true,
-            "--no-per-tile" => no_per_tile = true,
-            "--no-overrep" => no_overrep = true,
-            "--no-adapter" => no_adapter = true,
-            "--no-html" => no_html = true,
-            "--no-json" => no_json = true,
-            "--fast" => fast = true,
-            "--multiqc" => multiqc = true,
-            "--long-read" => long_read = true,
-            "--compare" => compare = true,
-            "--in2" => {
-                i += 1;
-                if i >= args.len() {
-                    return Err("--in2 requires a file path".into());
-                }
-                paired_r2 = Some(args[i].clone());
-            }
-            "--threads" => {
-                i += 1;
-                if i >= args.len() {
-                    return Err("--threads requires a value".into());
-                }
-                let n: usize = args[i]
-                    .parse()
-                    .map_err(|_| format!("--threads must be a positive integer, got '{}'", args[i]))?;
-                if n == 0 {
-                    return Err("--threads must be at least 1".into());
-                }
-                threads = Some(n);
-            }
-            arg if arg.starts_with("--") => {
-                return Err(format!("Unknown option: {}  (use --help for usage)", arg));
-            }
-            path => input_files.push(path.to_string()),
+impl Job {
+    fn label(&self) -> String {
+        match self {
+            Job::Single(p) => display_name(p),
+            Job::Pair(a, b) => format!("{} + {}", display_name(a), display_name(b)),
         }
-        i += 1;
     }
-
-    if input_files.is_empty() {
-        return Err("No input files specified. Use --help for usage.".into());
-    }
-
-    Ok(CliConfig {
-        input_files,
-        headless,
-        output_dir,
-        trim,
-        min_length,
-        custom_adapters,
-        quality_trim,
-        strict,
-        threads,
-        paired_r2,
-        no_kmer,
-        no_duplication,
-        no_per_tile,
-        no_overrep,
-        no_adapter,
-        no_html,
-        no_json,
-        fast,
-        multiqc,
-        long_read,
-        poly_g,
-        poly_g_min,
-        poly_x,
-        poly_x_min,
-        cut_right,
-        cut_front,
-        cut_tail,
-        window_size,
-        window_qual,
-        trim_front,
-        trim_tail,
-        min_quality,
-        max_n,
-        compare,
-    })
 }
 
-// ---------------------------------------------------------------------------
-// Output helpers
-// ---------------------------------------------------------------------------
+struct JobResult {
+    job: Job,
+    outcome: Result<Vec<FileStats>, String>,
+}
 
-fn print_file_summary(f: &types::FileStats) {
+fn display_name(p: &str) -> String {
+    if p == "-" {
+        return "stdin".into();
+    }
+    Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_string()
+}
+
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("error: {msg}");
+    std::process::exit(1);
+}
+
+fn command_line() -> String {
+    std::env::args()
+        .map(
+            |a| {
+                if a.contains([' ', '\'', '"']) || a.is_empty() {
+                    format!("'{}'", a.replace('\'', "'\\''"))
+                } else {
+                    a
+                }
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn build_jobs(cli: &Cli) -> Vec<Job> {
+    if let Some(r2) = &cli.in2 {
+        if cli.inputs.len() != 1 {
+            fail("--in2 needs exactly one R1 input file");
+        }
+        return vec![Job::Pair(cli.inputs[0].clone(), r2.clone())];
+    }
+    if cli.paired {
+        return match cli::pair_inputs(&cli.inputs) {
+            Ok(p) => p.into_iter().map(|(a, b)| Job::Pair(a, b)).collect(),
+            Err(e) => fail(e),
+        };
+    }
+    cli.inputs.iter().cloned().map(Job::Single).collect()
+}
+
+fn validate_inputs(jobs: &[Job], cfg: &ProcessConfig) {
+    let mut stdin_uses = 0;
+    let paths: Vec<&String> = jobs
+        .iter()
+        .flat_map(|j| match j {
+            Job::Single(p) => vec![p],
+            Job::Pair(a, b) => vec![a, b],
+        })
+        .collect();
+    for p in &paths {
+        if p.as_str() == "-" {
+            stdin_uses += 1;
+            continue;
+        }
+        match std::fs::metadata(p) {
+            Ok(m) if m.is_file() || m.file_type().is_fifo_like() => {}
+            Ok(_) => fail(format!("'{p}' is not a regular file")),
+            Err(e) => fail(format!("cannot open '{p}': {e}")),
+        }
+    }
+    if stdin_uses > 1 {
+        fail("stdin ('-') can only be used once");
+    }
+    let out_paths = [&cfg.out1, &cfg.out2];
+    if jobs.len() > 1 && out_paths.iter().any(|o| o.is_some()) {
+        fail("--out1/--out2 can only be used with a single input (or one read pair)");
+    }
+    if cfg.out2.is_some() && !matches!(jobs.first(), Some(Job::Pair(..))) {
+        fail("--out2 needs paired-end input (--in2 or --paired)");
+    }
+    for o in out_paths.into_iter().flatten() {
+        if paths.iter().any(|p| same_file(p, o)) {
+            fail(format!("output '{o}' would overwrite an input file"));
+        }
+    }
+}
+
+trait FifoLike {
+    fn is_fifo_like(&self) -> bool;
+}
+impl FifoLike for std::fs::FileType {
+    #[cfg(unix)]
+    fn is_fifo_like(&self) -> bool {
+        use std::os::unix::fs::FileTypeExt;
+        self.is_fifo() || self.is_char_device()
+    }
+    #[cfg(not(unix))]
+    fn is_fifo_like(&self) -> bool {
+        false
+    }
+}
+
+fn same_file(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// Run every job on the calling thread, publishing progress into `state`.
+fn run_jobs(jobs: Vec<Job>, cfg: ProcessConfig, state: Arc<Mutex<SharedState>>, mon: Monitor) -> Vec<JobResult> {
+    let mut results = Vec::with_capacity(jobs.len());
+    for (i, job) in jobs.into_iter().enumerate() {
+        if mon.cancelled() {
+            break;
+        }
+        {
+            let mut s = state.lock().unwrap();
+            s.current_file_idx = i;
+            s.current = None;
+        }
+        mon.log(LogLevel::Info, format!("Processing {}", job.label()));
+        let t0 = Instant::now();
+        let outcome = match &job {
+            Job::Single(p) => run_single(p, &cfg, &mon).map(|f| vec![f]),
+            Job::Pair(a, b) => run_pair(a, b, &cfg, &mon).map(|(x, y)| vec![x, y]),
+        }
+        .map_err(|e| e.to_string());
+        match &outcome {
+            Ok(files) => {
+                let reads: u64 = files.iter().map(|f| f.read_count).sum();
+                mon.log(
+                    LogLevel::Success,
+                    format!("{}: {} reads in {:.1}s", job.label(), format_number(reads), t0.elapsed().as_secs_f64()),
+                );
+                let mut s = state.lock().unwrap();
+                s.current = None;
+                s.completed_files.extend(files.iter().cloned());
+            }
+            Err(e) if mon.cancelled() => {
+                let _ = e;
+                mon.log(LogLevel::Warning, "Cancelled".to_string());
+            }
+            Err(e) => mon.log(LogLevel::Error, format!("{}: {e}", job.label())),
+        }
+        results.push(JobResult { job, outcome });
+    }
+    let mut s = state.lock().unwrap();
+    s.status = if mon.cancelled() {
+        ProcessingStatus::Error("cancelled".into())
+    } else if results.iter().all(|r| r.outcome.is_err()) && !results.is_empty() {
+        ProcessingStatus::Error("all inputs failed".into())
+    } else {
+        ProcessingStatus::Completed
+    };
+    results
+}
+
+/// Live single-line progress on stderr for headless runs in a terminal.
+fn progress_loop(state: Arc<Mutex<SharedState>>, done: Arc<std::sync::atomic::AtomicBool>, total_jobs: usize) {
+    let mut err = stderr();
+    let start = Instant::now();
+    while !done.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(200));
+        let (line, has) = {
+            let s = state.lock().unwrap();
+            match &s.current {
+                Some(f) => {
+                    let pct = if f.file_size > 0 {
+                        format!("{:5.1}%", f.bytes_processed as f64 / f.file_size as f64 * 100.0)
+                    } else {
+                        "  …  ".into()
+                    };
+                    let secs = start.elapsed().as_secs_f64().max(0.001);
+                    let done_reads: u64 =
+                        s.completed_files.iter().map(|c| c.input_reads()).sum::<u64>() + f.input_reads();
+                    (
+                        format!(
+                            "[{}/{}] {} {pct}  {} reads  {:.2} M reads/s",
+                            s.current_file_idx + 1,
+                            total_jobs,
+                            f.file_name(),
+                            format_number(f.input_reads()),
+                            done_reads as f64 / secs / 1e6
+                        ),
+                        true,
+                    )
+                }
+                None => (String::new(), false),
+            }
+        };
+        if has {
+            let _ = write!(err, "\r\x1b[2K{line}");
+            let _ = err.flush();
+        }
+    }
+    let _ = write!(err, "\r\x1b[2K");
+    let _ = err.flush();
+}
+
+fn run_tui(state: &Arc<Mutex<SharedState>>, mon: &Monitor) -> bool {
+    let mut terminal = match tui::setup_terminal() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("warning: could not initialise the terminal UI ({e}); continuing headless");
+            return false;
+        }
+    };
+    let tick = Duration::from_millis(80);
+    loop {
+        let snap = state.lock().unwrap().clone();
+        let _ = terminal.draw(|f| tui::render(f, &snap));
+        if event::poll(tick).unwrap_or(false) {
+            if let Ok(Event::Key(key)) = event::read() {
+                let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+                if key.code == KeyCode::Char('q') || key.code == KeyCode::Esc || ctrl_c {
+                    mon.cancel.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        if !matches!(snap.status, ProcessingStatus::Running) {
+            thread::sleep(Duration::from_millis(500));
+            break;
+        }
+    }
+    tui::restore_terminal(&mut terminal);
+    true
+}
+
+fn status_word(s: Option<QcStatus>) -> String {
+    match s {
+        Some(QcStatus::Pass) => "\x1b[32mPASS\x1b[0m".into(),
+        Some(QcStatus::Warn) => "\x1b[33mWARN\x1b[0m".into(),
+        Some(QcStatus::Fail) => "\x1b[31mFAIL\x1b[0m".into(),
+        None => "—".into(),
+    }
+}
+
+fn print_file_summary(f: &FileStats, color: bool) {
     let (n50, n90) = f.compute_n50_n90();
-    let fname = std::path::Path::new(&f.file_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&f.file_path);
-
-    println!(
-        "  File:            {}\n  \
-         Reads:           {}\n  \
-         Total bases:     {}\n  \
-         Avg length:      {:.1} bp\n  \
-         Min / Max:       {} / {} bp\n  \
-         N50 / N90:       {} / {} bp\n  \
-         GC content:      {:.2}%\n  \
-         Avg quality:     Q{:.1}\n  \
-         Q20 bases:       {:.1}%\n  \
-         Q30 bases:       {:.1}%\n  \
-         Adapter cont:    {:.2}%\n  \
-         Dup rate (est):  {:.1}%",
-        fname,
-        format_number(f.read_count),
-        types::format_bases(f.total_bases),
-        f.avg_length(),
-        f.effective_min_length(), f.max_length,
-        n50, n90,
-        f.gc_content(),
-        f.avg_quality(),
-        f.q20_pct(),
-        f.q30_pct(),
-        f.adapter_pct(),
-        f.dup_rate_pct,
-    );
-    if f.trimmed_reads > 0 {
-        println!("  Trimmed reads:   {} ({:.1}%)", format_number(f.trimmed_reads), f.trimmed_pct());
-        if let Some(ref tp) = f.trim_output_path {
-            println!("  Trim output:     {}", tp);
+    let st = if color {
+        status_word(f.worst_status())
+    } else {
+        report::html::esc(f.worst_status().map(|s| s.label()).unwrap_or("—"))
+    };
+    let mate = f.mate.map(|m| format!(" (R{m})")).unwrap_or_default();
+    println!("  {}{mate}  [{}]  {st}", f.file_name(), f.input_format);
+    let mut rows: Vec<(&str, String)> = vec![
+        ("Reads", format_number(f.read_count)),
+        ("Bases", format_bases(f.total_bases)),
+        (
+            "Length",
+            format!(
+                "mean {:.1} · min {} · max {} · N50 {} · N90 {}",
+                f.avg_length(),
+                f.effective_min_length(),
+                f.max_length,
+                n50,
+                n90
+            ),
+        ),
+        ("GC", format!("{:.2}%", f.gc_content())),
+    ];
+    if f.has_quality() {
+        rows.push((
+            "Quality",
+            format!(
+                "mean Q{:.1} · error-weighted Q{:.1} · ≥Q20 {:.1}% · ≥Q30 {:.1}% (bases)",
+                f.avg_quality(),
+                f.error_weighted_quality().unwrap_or(0.0),
+                f.q20_pct(),
+                f.q30_pct()
+            ),
+        ));
+    }
+    if !f.adapter_names.is_empty() {
+        rows.push((
+            "Adapters",
+            format!("{:.2}% of reads · max curve {:.2}%", f.adapter_pct(), f.max_adapter_content()),
+        ));
+    }
+    if !f.dup_method.is_empty() {
+        rows.push(("Duplication", format!("{:.1}% ({})", f.dup_rate_pct, f.dup_method)));
+    }
+    if let Some(b) = &f.before_trim {
+        rows.push((
+            "Processing",
+            format!(
+                "{} → {} reads ({:.2}% filtered) · {} → {} · {} reads trimmed",
+                format_number(b.read_count),
+                format_number(f.read_count),
+                f.filtered_pct(),
+                format_bases(b.total_bases),
+                format_bases(f.total_bases),
+                format_number(f.trim.reads_trimmed)
+            ),
+        ));
+        let reasons: Vec<String> = f
+            .filter
+            .rows()
+            .into_iter()
+            .filter(|r| r.1 > 0)
+            .map(|(n, c)| format!("{n}: {}", format_number(c)))
+            .collect();
+        if !reasons.is_empty() {
+            rows.push(("Filtered", reasons.join(" · ")));
         }
     }
-    if !f.per_tile_quality.is_empty() {
-        println!("  Illumina tiles:  {}", f.per_tile_quality.len());
+    if let (Some(p), Some(1)) = (&f.pair, f.mate) {
+        let ins = p
+            .insert_summary()
+            .map(|(m, med, _)| format!(" · insert mean {m:.0} / median {med} bp"))
+            .unwrap_or_default();
+        rows.push(("Pairs", format!("{} · {:.1}% overlapping{ins}", format_number(p.pairs), p.overlap_pct())));
+    }
+    if f.malformed_records > 0 {
+        rows.push(("Malformed", format!("{} records skipped", format_number(f.malformed_records))));
+    }
+    if let Some(o) = &f.trim_output_path {
+        rows.push(("Output", o.clone()));
+    }
+    for (k, v) in rows {
+        println!("    {k:<12} {v}");
+    }
+    let flagged: Vec<String> = f
+        .module_status
+        .iter()
+        .filter(|(_, s)| *s != QcStatus::Pass)
+        .map(|(n, s)| format!("{n} ({})", s.label().to_lowercase()))
+        .collect();
+    if !flagged.is_empty() {
+        println!("    {:<12} {}", "Flags", flagged.join(", "));
+    }
+    let sugg = report::suggest_parameters(f);
+    if !sugg.is_empty() && f.before_trim.is_none() {
+        println!("    Suggested:");
+        for s in sugg {
+            println!("      {:<34} {}", s.option, s.reason);
+        }
     }
     println!();
 }
 
-// ---------------------------------------------------------------------------
-// Main
-// ---------------------------------------------------------------------------
+fn write_out(path: PathBuf, content: &str, written: &mut Vec<(String, String)>, kind: &str) {
+    match std::fs::write(&path, content) {
+        Ok(()) => written.push((kind.to_string(), path.display().to_string())),
+        Err(e) => eprintln!("warning: could not write {}: {e}", path.display()),
+    }
+}
 
 fn main() {
-    let cfg = match parse_args() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        }
-    };
-
-    // Configure rayon thread pool
-    if let Some(n) = cfg.threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .build_global()
-            .unwrap_or_else(|e| eprintln!("Warning: could not set thread count: {}", e));
+    let cli = Cli::parse_from(cli::normalize_args(std::env::args()));
+    if let Some(shell) = cli.completions {
+        clap_complete::generate(shell, &mut Cli::command(), "biofastq-a", &mut stdout());
+        return;
     }
-
-    // Validate input files
-    for path in &cfg.input_files {
-        match std::fs::metadata(path) {
-            Ok(m) if m.is_file() => {}
-            Ok(_) => {
-                eprintln!("Error: '{}' is not a regular file.", path);
-                std::process::exit(1);
-            }
-            Err(e) => {
-                eprintln!("Error: Cannot open '{}': {}", path, e);
-                std::process::exit(1);
-            }
+    let cfg = cli.process_config().unwrap_or_else(|e| fail(e));
+    let jobs = build_jobs(&cli);
+    validate_inputs(&jobs, &cfg);
+    if let Err(e) = std::fs::create_dir_all(&cli.output_dir) {
+        fail(format!("cannot create output directory '{}': {e}", cli.output_dir));
+    }
+    if let Some(n) = cli.threads {
+        if let Err(e) = rayon::ThreadPoolBuilder::new().num_threads(n as usize).build_global() {
+            eprintln!("warning: could not set thread count: {e}");
         }
     }
 
-    // Ensure output directory exists
-    if let Err(e) = std::fs::create_dir_all(&cfg.output_dir) {
-        eprintln!(
-            "Error: Cannot create output directory '{}': {}",
-            cfg.output_dir, e
-        );
-        std::process::exit(1);
-    }
-
-    // Validate --in2 is only used with a single R1 input
-    if cfg.paired_r2.is_some() && cfg.input_files.len() != 1 {
-        eprintln!("Error: --in2 requires exactly one R1 input file.");
-        std::process::exit(1);
-    }
-
-    let flags = FeatureFlags {
-        kmer_analysis:    !(cfg.no_kmer        || cfg.fast),
-        duplication_check:!(cfg.no_duplication || cfg.fast),
-        per_tile_quality: !(cfg.no_per_tile    || cfg.fast),
-        overrep_sequences:!(cfg.no_overrep     || cfg.fast),
-        adapter_detection: !cfg.no_adapter,
-        html_report:       !cfg.no_html,
-        json_report:       !cfg.no_json,
+    let quiet = cli.quiet;
+    let use_tui = !cli.headless
+        && !quiet
+        && stdout().is_terminal()
+        && !jobs.iter().any(|j| matches!(j, Job::Single(p) if p == "-"))
+        && cfg.out1.as_deref() != Some("-");
+    let state = Arc::new(Mutex::new(SharedState::new(jobs.len())));
+    let on_log: LogFn = if use_tui {
+        Arc::new(|_, _| {})
+    } else {
+        Arc::new(move |level, msg: &str| match level {
+            LogLevel::Error => eprintln!("\r\x1b[2Kerror: {msg}"),
+            LogLevel::Warning if !quiet => eprintln!("\r\x1b[2Kwarning: {msg}"),
+            _ => {}
+        })
     };
+    let mon = Monitor { shared: Some(state.clone()), on_log: Some(on_log), cancel: Default::default() };
 
-    let mut process_config = ProcessConfig {
-        trim_output: cfg.trim,
-        min_length: cfg.min_length,
-        output_dir: cfg.output_dir.clone(),
-        custom_adapters: cfg.custom_adapters.clone(),
-        quality_trim_threshold: cfg.quality_trim,
-        strict: cfg.strict,
-        paired_end_r2: cfg.paired_r2.clone(),
-        flags,
-        ..ProcessConfig::default()
-    };
-    process_config.poly_g_min_len = if cfg.poly_g { cfg.poly_g_min } else { 0 };
-    process_config.poly_x_min_len = if cfg.poly_x { cfg.poly_x_min } else { 0 };
-    process_config.cut_right_window = if cfg.cut_right { cfg.window_size } else { 0 };
-    process_config.cut_right_qual   = cfg.window_qual;
-    process_config.cut_front_window = if cfg.cut_front { cfg.window_size } else { 0 };
-    process_config.cut_front_qual   = cfg.window_qual;
-    process_config.cut_tail_window  = if cfg.cut_tail { cfg.window_size } else { 0 };
-    process_config.cut_tail_qual    = cfg.window_qual;
-    process_config.trim_front_bases = cfg.trim_front;
-    process_config.trim_tail_bases  = cfg.trim_tail;
-    process_config.min_avg_quality  = cfg.min_quality;
-    process_config.max_n_bases      = cfg.max_n;
-    process_config.is_long_read     = cfg.long_read;
-    // Note: process_config.compare (old pre-pass mode) is intentionally not set here.
-    // The --compare flag now generates a post-processing two-file comparison report.
-
-    let n_files = cfg.input_files.len();
-    let state = Arc::new(Mutex::new(SharedState::new(n_files)));
-
-    // Panic hook — always restore terminal
+    // Always restore the terminal, even on panic.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
@@ -510,124 +430,163 @@ fn main() {
         default_hook(info);
     }));
 
-    // Stash flags before process_config is moved into the thread
-    let report_flags = process_config.flags.clone();
-
-    // Spawn processing thread
-    let state_worker = Arc::clone(&state);
-    let files = cfg.input_files.clone();
-    let handle = thread::spawn(move || {
-        analysis::process_files(files, state_worker, process_config);
+    let started = Instant::now();
+    let worker = {
+        let (state, mon, cfg, jobs) = (state.clone(), mon.clone(), cfg.clone(), jobs.clone());
+        thread::spawn(move || run_jobs(jobs, cfg, state, mon))
+    };
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let progress = (!use_tui && !quiet && stderr().is_terminal()).then(|| {
+        let (s, d, n) = (state.clone(), done.clone(), jobs.len());
+        thread::spawn(move || progress_loop(s, d, n))
     });
-
-    // Only attempt the interactive TUI when explicitly requested and stdout is
-    // actually a terminal. Falling back to headless instead of hard-erroring
-    // means the analysis (already running on `handle`) completes and its
-    // output files are still written when run from CI, cron, a pipe, or any
-    // other non-interactive context that forgot --headless.
-    if !cfg.headless && stdout().is_terminal() {
-        match tui::setup_terminal() {
-            Ok(mut terminal) => {
-                let tick = Duration::from_millis(80);
-                loop {
-                    let snap = state.lock().unwrap().clone();
-                    let _ = terminal.draw(|f| tui::render(f, &snap));
-
-                    if crossterm::event::poll(tick).unwrap_or(false) {
-                        if let Ok(Event::Key(key)) = event::read() {
-                            if key.code == KeyCode::Char('q') || key.code == KeyCode::Esc {
-                                break;
-                            }
-                        }
-                    }
-
-                    if matches!(
-                        snap.status,
-                        ProcessingStatus::Completed | ProcessingStatus::Error(_)
-                    ) {
-                        thread::sleep(Duration::from_millis(600));
-                        break;
-                    }
-                }
-
-                tui::restore_terminal(&mut terminal);
-            }
-            Err(e) => {
-                eprintln!("Warning: could not initialise terminal ({}); continuing in headless mode.", e);
-            }
-        }
+    if use_tui {
+        run_tui(&state, &mon);
+    }
+    let results = worker.join().unwrap_or_else(|_| fail("worker thread panicked"));
+    done.store(true, Ordering::Relaxed);
+    if let Some(p) = progress {
+        let _ = p.join();
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    if mon.cancelled() {
+        eprintln!("Interrupted — no reports written.");
+        std::process::exit(130);
     }
 
-    let _ = handle.join();
+    let meta = ReportMeta {
+        generated: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        elapsed_secs: elapsed,
+        command: Some(command_line()),
+    };
+    let ok: Vec<(&Job, &Vec<FileStats>)> =
+        results.iter().filter_map(|r| r.outcome.as_ref().ok().map(|f| (&r.job, f))).collect();
+    let failed: Vec<(&Job, &String)> =
+        results.iter().filter_map(|r| r.outcome.as_ref().err().map(|e| (&r.job, e))).collect();
+    let all: Vec<&FileStats> = ok.iter().flat_map(|(_, f)| f.iter()).collect();
+    let out_dir = Path::new(&cli.output_dir);
+    let mut written: Vec<(String, String)> = Vec::new();
 
-    // ----- Report export & terminal summary -----
-    let snap = state.lock().unwrap().clone();
+    // Per-sample reports.
+    let mut entries: Vec<BatchEntry> = Vec::new();
+    let mut used_stems = std::collections::HashSet::new();
+    for (_, files) in &ok {
+        let refs: Vec<&FileStats> = files.iter().collect();
+        let mut stem = report::report_stem(&refs);
+        let mut k = 2;
+        while !used_stems.insert(stem.clone()) {
+            stem = format!("{}_{k}", report::report_stem(&refs));
+            k += 1;
+        }
+        let html_name = format!("{stem}_report.html");
+        if !cli.no_html {
+            write_out(out_dir.join(&html_name), &report::render_html(&refs, &meta), &mut written, "HTML report");
+        }
+        if !cli.no_json {
+            write_out(
+                out_dir.join(format!("{stem}_report.json")),
+                &report::render_json(&refs, &meta),
+                &mut written,
+                "JSON report",
+            );
+        }
+        entries.push(BatchEntry { files: refs, href: (!cli.no_html).then_some(html_name) });
+    }
+    let run_stem = if entries.len() == 1 { report::report_stem(&entries[0].files) } else { "batch".to_string() };
+    if entries.len() > 1 {
+        if !cli.no_html {
+            write_out(
+                out_dir.join("batch_report.html"),
+                &report::render_batch_html(&entries, &meta),
+                &mut written,
+                "Batch report",
+            );
+        }
+        if !cli.no_json {
+            write_out(out_dir.join("batch_report.json"), &report::render_json(&all, &meta), &mut written, "Batch JSON");
+        }
+    }
+    if cli.compare {
+        if all.len() < 2 {
+            eprintln!("warning: --compare needs at least two inputs; skipped");
+        } else {
+            write_out(out_dir.join("comparison.html"), &report::render_html(&all, &meta), &mut written, "Comparison");
+        }
+    }
+    if cli.multiqc && !all.is_empty() {
+        write_out(
+            out_dir.join(format!("{run_stem}_mqc.json")),
+            &report::render_multiqc(&all),
+            &mut written,
+            "MultiQC data",
+        );
+    }
+    if cli.tsv && !all.is_empty() {
+        write_out(
+            out_dir.join(format!("{run_stem}_summary.tsv")),
+            &report::render_tsv(&all),
+            &mut written,
+            "TSV summary",
+        );
+    }
 
-    match &snap.status {
-        ProcessingStatus::Completed => {
-            println!("\nAnalysis complete!\n");
-            for f in snap.all_files() {
-                print_file_summary(f);
-                // Auto-parameter suggestions
-                let suggestions = report::suggest_parameters(f);
-                if !suggestions.is_empty() {
-                    let fname = std::path::Path::new(&f.file_path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&f.file_path);
-                    println!("  Suggested parameters for {}:", fname);
-                    for s in &suggestions {
-                        println!("    {}", s);
-                    }
-                    println!();
-                }
-            }
-            if report_flags.html_report {
-                match report::export_html(&snap, &cfg.output_dir, &report_flags) {
-                    Ok(path) => println!("HTML report:  {}", path),
-                    Err(e) => eprintln!("Warning: HTML report failed: {}", e),
-                }
-            }
-            if report_flags.json_report {
-                match report::export_json(&snap, &cfg.output_dir) {
-                    Ok(path) => println!("JSON report:  {}", path),
-                    Err(e) => eprintln!("Warning: JSON report failed: {}", e),
-                }
-            }
-            if cfg.multiqc {
-                match report::export_multiqc(&snap, &cfg.output_dir) {
-                    Ok(path) => println!("MultiQC data: {}", path),
-                    Err(e) => eprintln!("Warning: MultiQC export failed: {}", e),
-                }
-            }
-            if cfg.compare {
-                let n_processed = snap.all_files().len();
-                if n_processed < 2 {
-                    eprintln!("Warning: --compare requires at least two input files. Skipping comparison report.");
-                } else {
-                    if n_processed > 2 {
-                        eprintln!("Warning: --compare only compares the first two files. {} additional file(s) ignored.", n_processed - 2);
-                    }
-                    match report::export_comparison_html(&snap, &cfg.output_dir) {
-                        Ok(path) => println!("Comparison:   {}", path),
-                        Err(e) => eprintln!("Warning: Comparison report failed: {}", e),
-                    }
-                }
-            }
-            let elapsed = snap.elapsed_secs();
-            let total_reads: u64 = snap.all_files().iter().map(|f| f.read_count).sum();
-            let total_bytes: u64 = snap.all_files().iter().map(|f| f.file_size).sum();
-            let rps = if elapsed > 0.0 { total_reads as f64 / elapsed } else { 0.0 };
-            let mbs = if elapsed > 0.0 { total_bytes as f64 / 1_048_576.0 / elapsed } else { 0.0 };
-            println!("\nProcessing time:  {:.1}s", elapsed);
-            println!("Throughput:       {:.0} reads/s  |  {:.0} MB/s", rps, mbs);
+    // Terminal summary (on stderr when processed reads go to stdout).
+    let to_stdout_data = cfg.out1.as_deref() == Some("-");
+    if !quiet && !to_stdout_data {
+        let color = stdout().is_terminal();
+        println!();
+        for f in &all {
+            print_file_summary(f, color);
         }
-        ProcessingStatus::Error(e) => {
-            eprintln!("\nAnalysis failed: {}", e);
-            std::process::exit(1);
+        for (kind, path) in &written {
+            println!("  {kind:<14} {path}");
         }
-        ProcessingStatus::Running => {
-            println!("\nAnalysis was interrupted.");
+        let reads: u64 = all.iter().map(|f| f.input_reads()).sum();
+        let bytes: u64 = all.iter().map(|f| f.file_size).sum();
+        println!(
+            "\n  Finished in {} · {:.2} M reads/s{}",
+            if elapsed < 1.0 { format!("{:.0} ms", elapsed * 1000.0) } else { format!("{elapsed:.2} s") },
+            reads as f64 / elapsed.max(1e-9) / 1e6,
+            if bytes > 0 {
+                format!(" · {:.0} MB/s", bytes as f64 / 1_048_576.0 / elapsed.max(1e-9))
+            } else {
+                String::new()
+            }
+        );
+    }
+
+    for (job, e) in &failed {
+        eprintln!("error: {}: {e}", job.label());
+    }
+    if !failed.is_empty() {
+        std::process::exit(1);
+    }
+    if let Some(level) = cli.fail_on {
+        let threshold = match level {
+            FailOn::Warn => QcStatus::Warn,
+            FailOn::Fail => QcStatus::Fail,
+        };
+        let hits: Vec<String> = all
+            .iter()
+            .flat_map(|f| {
+                f.module_status
+                    .iter()
+                    .filter(|(_, s)| *s >= threshold)
+                    .map(move |(n, s)| format!("{}: {n} ({})", f.file_name(), s.label()))
+            })
+            .collect();
+        if !hits.is_empty() {
+            if !quiet {
+                eprintln!(
+                    "QC gate (--fail-on {}): {} module(s) flagged",
+                    if threshold == QcStatus::Warn { "warn" } else { "fail" },
+                    hits.len()
+                );
+                for h in hits.iter().take(20) {
+                    eprintln!("  {h}");
+                }
+            }
+            std::process::exit(2);
         }
     }
 }
