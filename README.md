@@ -33,7 +33,7 @@ BioFastq-A reads FASTQ or FASTA (plain, gzip/BGZF, bzip2, xz, zstd or stdin) and
 
 ## Benchmarks
 
-Gzipped FASTQ, 1,000,000 reads × 150 bp, 4 vCPU (Linux x86-64), best of 3 runs, warm cache. Produced with [`benchmark.sh`](benchmark.sh).
+Synthetic gzipped FASTQ, 1,000,000 reads × 150 bp, 4 vCPU (Linux x86-64), best of 3 runs, warm cache. Produced with [`benchmark.sh`](benchmark.sh).
 
 | Command | Wall time | Peak memory |
 |---|---:|---:|
@@ -43,7 +43,16 @@ Gzipped FASTQ, 1,000,000 reads × 150 bp, 4 vCPU (Linux x86-64), best of 3 runs,
 | **biofastq-a `--trim --cut-right --poly-g`** | **2.74 s** | **211 MB** |
 | fastp 0.23.4 (default trimming, gzip output) | 6.63 s | 1,771 MB |
 
-<!-- NA12878 -->
+Real paired-end data: the first 2,000,000 read pairs of NA12878 (ERR194147, HiSeq 2000, 2 × 101 bp, 293 MB gzipped),
+same machine (`./benchmark.sh` with `READS=2000000`):
+
+| Command | Wall time | Peak memory |
+|---|---:|---:|
+| **biofastq-a `--in2`** (QC, insert sizes) | **4.28 s** | **394 MB** |
+| fastp 0.23.4 `-A -G -Q -L` | 7.62 s | 2,152 MB |
+| **biofastq-a `--in2 --trim`** (adapters + overlap trimming) | **8.04 s** | **468 MB** |
+| fastp 0.23.4 (default trimming, `--detect_adapter_for_pe`) | 12.02 s | 2,077 MB |
+
 
 Version 2.4.0 against 2.3.1 on the same machine and data:
 
