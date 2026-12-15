@@ -63,6 +63,58 @@ pub fn detect_insert(r1: &[u8], rc2: &[u8], min_overlap: usize, max_mismatch: us
     None
 }
 
+/// Phred at or above which a base can overrule its mate (`--correction`).
+pub const CORRECT_HIGH_Q: u8 = 30;
+/// Phred at or below which a base may be overruled.
+pub const CORRECT_LOW_Q: u8 = 15;
+
+#[inline]
+fn complement(b: u8) -> u8 {
+    match b {
+        b'A' | b'a' => b'T',
+        b'C' | b'c' => b'G',
+        b'G' | b'g' => b'C',
+        b'T' | b't' => b'A',
+        _ => b'N',
+    }
+}
+
+/// Correct mismatches inside the overlap of a read pair with insert size
+/// `insert` (as returned by [`detect_insert`]).
+///
+/// R1 position `i` and R2 position `insert − 1 − i` cover the same fragment
+/// base. Where they disagree and one call has Phred ≥ 30 while the other has
+/// Phred ≤ 15, the low-quality call is replaced by the high-quality one (and
+/// takes its quality). Qualities are Phred+33. Returns the number of bases
+/// changed in R1 and in R2.
+pub fn correct_overlap(insert: usize, s1: &mut [u8], q1: &mut [u8], s2: &mut [u8], q2: &mut [u8]) -> (u32, u32) {
+    let (l1, l2) = (s1.len(), s2.len());
+    if insert == 0 || q1.len() != l1 || q2.len() != l2 {
+        return (0, 0);
+    }
+    let lo = insert.saturating_sub(l2);
+    let hi = l1.min(insert);
+    let (mut c1, mut c2) = (0u32, 0u32);
+    let (high, low) = (CORRECT_HIGH_Q + 33, CORRECT_LOW_Q + 33);
+    for i in lo..hi {
+        let j = insert - 1 - i;
+        let b2 = complement(s2[j]);
+        if s1[i].eq_ignore_ascii_case(&b2) {
+            continue;
+        }
+        if q1[i] >= high && q2[j] <= low {
+            s2[j] = complement(s1[i]);
+            q2[j] = q1[i];
+            c2 += 1;
+        } else if q2[j] >= high && q1[i] <= low {
+            s1[i] = b2;
+            q1[i] = q2[j];
+            c1 += 1;
+        }
+    }
+    (c1, c2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +154,47 @@ mod tests {
         let r1 = &FRAG[..60];
         let r2 = b"TTTTGGGGCCCCAAAATTTTGGGGCCCCAAAATTTTGGGGCCCCAAAATTTTGGGGCCCC";
         assert_eq!(detect_insert(r1, &rc(r2), 30, 5), None);
+    }
+
+    #[test]
+    fn correction_uses_the_confident_mate() {
+        // Fragment of 78 bp, 60 bp reads overlapping by 42 bp (R1[18..60] ↔ R2[0..42]).
+        let mut s1 = FRAG[..60].to_vec();
+        let mut s2 = rc(&FRAG[18..78]);
+        let mut q1 = vec![b'I'; 60]; // Q40
+        let mut q2 = vec![b'I'; 60];
+        // R1 error at fragment position 30 (low quality), R2 error at fragment position 50 (low quality).
+        s1[30] = if s1[30] == b'A' { b'C' } else { b'A' };
+        q1[30] = b'#'; // Q2
+        let j = 78 - 1 - 50;
+        s2[j] = if s2[j] == b'A' { b'C' } else { b'A' };
+        q2[j] = b'+'; // Q10
+                      // A confident disagreement must be left alone.
+        s1[40] = if s1[40] == b'A' { b'C' } else { b'A' };
+        let ins = detect_insert(&s1, &rc(&s2), 30, 5).unwrap();
+        assert_eq!(ins, 78);
+        assert_eq!(correct_overlap(ins, &mut s1, &mut q1, &mut s2, &mut q2), (1, 1));
+        assert_eq!(s1[30], FRAG[30]);
+        assert_eq!(q1[30], b'I');
+        assert_eq!(rc(&s2)[50 - 18], FRAG[50]);
+        assert_ne!(s1[40], FRAG[40], "two confident calls are not changed");
+        // Outside the overlap nothing is touched.
+        assert_eq!(&s1[..18], &FRAG[..18]);
+    }
+
+    #[test]
+    fn correction_on_short_insert_ignores_adapter_tails() {
+        let frag = &FRAG[..40];
+        let mut s1 = frag.to_vec();
+        s1.extend_from_slice(b"AGATCGGAAGAGCACACGTC");
+        let mut s2 = rc(frag);
+        s2.extend_from_slice(b"AGATCGGAAGAGCGTCGTGT");
+        let (mut q1, mut q2) = (vec![b'I'; 60], vec![b'I'; 60]);
+        s1[5] = b'N';
+        q1[5] = b'#';
+        let ins = detect_insert(&s1, &rc(&s2), 30, 5).unwrap();
+        assert_eq!(ins, 40);
+        assert_eq!(correct_overlap(ins, &mut s1, &mut q1, &mut s2, &mut q2), (1, 0));
+        assert_eq!(&s1[..40], frag);
     }
 }

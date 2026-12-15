@@ -39,6 +39,7 @@ main{max-width:1180px;margin:0 auto;padding:32px 24px 0}
 .opt-row:last-child{border-bottom:0}
 .opt-row label{display:flex;align-items:center;gap:8px;cursor:pointer}
 .opt-row small{color:var(--muted);display:block;font-size:11.5px}
+.opt-row input[type=text]{width:96px;padding:4px 6px;border:1px solid var(--border);border-radius:5px;background:var(--bg);color:var(--text);font-family:ui-monospace,monospace}
 .opt-row input[type=number]{width:76px;padding:4px 6px;border:1px solid var(--border);border-radius:5px;background:var(--bg);color:var(--text)}
 select{padding:5px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);font-size:13px}
 .modules{display:flex;gap:14px;flex-wrap:wrap;padding-top:8px}
@@ -142,6 +143,8 @@ footer{text-align:center;color:var(--muted);font-size:12px;padding:32px 24px;mar
       <div class="opt-row"><label><input type="checkbox" id="o-cut"> Sliding-window 3′ cut <small>--cut-right, window 4</small></label><input type="number" id="o-wq" min="0" max="93" value="20" title="--window-quality"></div>
       <div class="opt-row"><div>Minimum length <small>--min-length (empty = 20 when processing)</small></div><input type="number" id="o-minlen" min="0" placeholder="20"></div>
       <div class="opt-row"><div>Max expected errors <small>--max-ee (empty = off)</small></div><input type="number" id="o-maxee" min="0" step="0.5"></div>
+      <div class="opt-row"><label><input type="checkbox" id="o-dedup"> Remove duplicates <small>--dedup, keep the first copy of identical reads</small></label></div>
+      <div class="opt-row"><div>UMI to read name <small>--umi, e.g. read1:8, read1:8:2 (2-base spacer) or index</small></div><input type="text" id="o-umi" placeholder="off" size="10" pattern="(read1|r1):[0-9]+(:[0-9]+)?|index"></div>
       <div class="opt-row"><div>Max reads <small>--max-reads, analyse only the first N (empty = all)</small></div><input type="number" id="o-maxreads" min="1"></div>
       <div class="modules">
         <label><input type="checkbox" id="m-kmer" checked> k-mers</label>
@@ -190,10 +193,11 @@ footer{text-align:center;color:var(--muted);font-size:12px;padding:32px 24px;mar
       <tbody>
         <tr><td>All QC modules (quality, GC, N, length, adapters, k-mers, overrepresented, duplication, tiles, EE)</td><td class="yes">✓</td><td class="yes">✓</td><td>Same code, same numbers</td></tr>
         <tr><td>Adapter / poly-G / quality trimming and read filters</td><td class="yes">✓</td><td class="yes">✓</td><td>Trimmed reads downloadable as .gz</td></tr>
+        <tr><td>Duplicate removal, UMI extraction (read1 / index)</td><td class="yes">✓</td><td class="yes">✓</td><td>Deterministic: the first copy is kept</td></tr>
         <tr><td>Reports: HTML, JSON, TSV, MultiQC</td><td class="yes">✓</td><td class="yes">✓</td><td>Identical formats</td></tr>
         <tr><td>gzip input</td><td class="yes">✓</td><td class="yes">✓</td><td></td></tr>
         <tr><td>bzip2 / xz / zstd input</td><td class="yes">✓</td><td class="no">—</td><td>Decompress first</td></tr>
-        <tr><td>Paired-end mode (insert size, overlap-based adapter trimming)</td><td class="yes">✓</td><td class="no">—</td><td>Analyse R1 and R2 separately here</td></tr>
+        <tr><td>Paired-end mode (insert size, overlap adapter trimming, base correction, pair dedup, R2 UMIs)</td><td class="yes">✓</td><td class="no">—</td><td>Analyse R1 and R2 separately here</td></tr>
         <tr><td>Multi-threading, streaming, files larger than memory</td><td class="yes">✓</td><td class="no">—</td><td>The browser holds the whole file in memory</td></tr>
         <tr><td>Live terminal UI, batch and comparison reports, <code>--fail-on</code></td><td class="yes">✓</td><td class="no">—</td><td></td></tr>
       </tbody>
@@ -213,16 +217,17 @@ let selected = null;
 
 // ---------- options ----------
 const PRESETS = {
-  qc:       { trim: false, polyg: 0,  cut: false, wq: 20, minlen: '', maxee: '', long: false },
-  illumina: { trim: true,  polyg: 0,  cut: false, wq: 20, minlen: '', maxee: '', long: false },
-  twocolor: { trim: true,  polyg: 10, cut: false, wq: 20, minlen: '', maxee: '', long: false },
-  strict:   { trim: true,  polyg: 10, cut: true,  wq: 20, minlen: 36, maxee: 2, long: false },
-  long:     { trim: false, polyg: 0,  cut: false, wq: 20, minlen: '', maxee: '', long: true },
+  qc:       { trim: false, polyg: 0,  cut: false, wq: 20, minlen: '', maxee: '', long: false, dedup: false },
+  illumina: { trim: true,  polyg: 0,  cut: false, wq: 20, minlen: '', maxee: '', long: false, dedup: false },
+  twocolor: { trim: true,  polyg: 10, cut: false, wq: 20, minlen: '', maxee: '', long: false, dedup: false },
+  strict:   { trim: true,  polyg: 10, cut: true,  wq: 20, minlen: 36, maxee: 2, long: false, dedup: false },
+  long:     { trim: false, polyg: 0,  cut: false, wq: 20, minlen: '', maxee: '', long: true, dedup: false },
 };
 $('preset').addEventListener('change', (e) => {
   const p = PRESETS[e.target.value];
   $('o-trim').checked = p.trim; $('o-polyg').value = p.polyg; $('o-cut').checked = p.cut; $('o-wq').value = p.wq;
   $('o-minlen').value = p.minlen; $('o-maxee').value = p.maxee; $('m-long').checked = p.long;
+  $('o-dedup').checked = p.dedup;
 });
 
 function readOptions() {
@@ -233,6 +238,8 @@ function readOptions() {
   if ($('o-cut').checked) { o.cutRight = true; o.windowQuality = int('o-wq') ?? 20; }
   const ml = int('o-minlen'); if (ml !== null) o.minLength = ml;
   const ee = $('o-maxee').value.trim(); if (ee !== '') o.maxEe = Math.max(0, Number(ee));
+  if ($('o-dedup').checked) o.dedup = true;
+  const umi = $('o-umi').value.trim(); if (umi) o.umi = umi;
   const mr = int('o-maxreads'); if (mr) o.maxReads = mr;
   if (!$('m-kmer').checked) o.noKmer = true;
   if (!$('m-dup').checked) o.noDup = true;

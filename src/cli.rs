@@ -2,7 +2,7 @@
 
 use clap::{ArgAction, Parser, ValueEnum};
 
-use biofastq_a::types::{FeatureFlags, PhredMode, ProcessConfig};
+use biofastq_a::types::{FeatureFlags, PhredMode, ProcessConfig, UmiConfig, UmiLoc};
 
 const EXAMPLES: &str = "\
 EXAMPLES:
@@ -166,6 +166,15 @@ pub struct Cli {
     /// Paired-end: maximum mismatches in the R1/R2 overlap.
     #[arg(long, value_name = "N", default_value_t = 5, help_heading = "Trimming")]
     pub overlap_diff: usize,
+    /// Paired-end: fix mismatches in the R1/R2 overlap from the mate with the confident call (Q≥30 vs Q≤15).
+    #[arg(long, help_heading = "Trimming")]
+    pub correction: bool,
+    /// Move a UMI into the read name: read1:LEN[:SKIP], read2:LEN[:SKIP] or index (Illumina header index).
+    #[arg(long, value_name = "LOC:LEN", value_parser = UmiConfig::parse, help_heading = "Trimming")]
+    pub umi: Option<UmiConfig>,
+    /// Text before the UMI in the read name (`name:PREFIX_UMI`); empty for `name:UMI`.
+    #[arg(long, value_name = "TEXT", default_value = "UMI", requires = "umi", help_heading = "Trimming")]
+    pub umi_prefix: String,
 
     // ----- Filtering -----------------------------------------------------
     /// Discard reads shorter than N after trimming (default 20 when processing).
@@ -186,6 +195,9 @@ pub struct Cli {
     /// Discard low-complexity reads: < PCT% of bases differ from the next (default 30).
     #[arg(long, value_name = "PCT", num_args = 0..=1, default_missing_value = "30", help_heading = "Filtering")]
     pub low_complexity: Option<f64>,
+    /// Remove exact duplicates: keep the first copy of each read (pair) and drop later identical ones.
+    #[arg(long, help_heading = "Filtering")]
+    pub dedup: bool,
 
     // ----- Performance / misc ---------------------------------------------
     /// Worker threads (default: all cores).
@@ -244,9 +256,26 @@ impl Cli {
                 return Err("--min-length is larger than --max-length".into());
             }
         }
+        let paired = self.in2.is_some() || self.paired;
+        if self.correction && !paired {
+            return Err("--correction needs paired-end input (--in2 or --paired)".into());
+        }
+        let umi = match &self.umi {
+            Some(u) if u.loc == UmiLoc::Read2 && !paired => {
+                return Err("--umi read2 needs paired-end input (--in2 or --paired)".into());
+            }
+            Some(u) => {
+                if !self.umi_prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                    return Err("--umi-prefix may only contain letters, digits, '_' and '-'".into());
+                }
+                Some(UmiConfig { prefix: self.umi_prefix.clone(), ..u.clone() })
+            }
+            None => None,
+        };
         let w = |on: bool| if on { self.window_size } else { 0 };
         Ok(ProcessConfig {
-            trim_output: self.trim || self.out1.is_some(),
+            // Read-modifying options write processed reads like --trim does.
+            trim_output: self.trim || self.out1.is_some() || self.dedup || self.correction || umi.is_some(),
             trim_adapters: self.trim,
             out1: self.out1.clone(),
             out2: self.out2.clone(),
@@ -285,6 +314,9 @@ impl Cli {
             },
             overlap_min_len: self.overlap_len.max(10),
             overlap_max_mismatch: self.overlap_diff,
+            correction: self.correction,
+            dedup: self.dedup,
+            umi,
         })
     }
 }

@@ -455,3 +455,207 @@ fn suggestions_describe_what_processing_left_unfixed() {
     let after: Vec<String> = suggest_parameters(&trimmed).into_iter().map(|s| s.option).collect();
     assert!(!after.iter().any(|o| o == "--trim"), "adapters were clipped: {after:?}");
 }
+
+fn fastq_records(text: &str) -> Vec<(String, String, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines.chunks(4).map(|c| (c[0][1..].to_string(), c[1].to_string(), c[3].to_string())).collect()
+}
+
+fn read_output(p: &Path) -> String {
+    let mut s = String::new();
+    flate2::read::MultiGzDecoder::new(std::fs::File::open(p).unwrap()).read_to_string(&mut s).unwrap_or_else(|_| {
+        s = std::fs::read_to_string(p).unwrap();
+        0
+    });
+    s
+}
+
+fn with_outputs(d: &Path, cfg: ProcessConfig) -> ProcessConfig {
+    ProcessConfig {
+        trim_output: true,
+        out1: Some(d.join("o1.fq").to_str().unwrap().into()),
+        out2: Some(d.join("o2.fq").to_str().unwrap().into()),
+        ..cfg
+    }
+}
+
+#[test]
+fn paired_end_correction_fixes_low_quality_mismatches_in_the_overlap() {
+    let d = tmp();
+    let (mut r1, mut r2) = (String::new(), String::new());
+    let mut truth = Vec::new();
+    let flip = |c: u8| match c {
+        b'A' => 'C',
+        b'C' => 'G',
+        b'G' => 'T',
+        _ => 'A',
+    };
+    for i in 0..300u64 {
+        // 150 bp insert, 100 bp reads: R1[50..100] overlaps R2[50..100].
+        let frag = dna(i + 7, 150);
+        let a: String = frag.chars().take(100).collect();
+        let b: String = revcomp(&frag).chars().take(100).collect();
+        let (mut a_err, mut qa) = (a.clone().into_bytes(), vec![b'I'; 100]);
+        let (mut b_err, mut qb) = (b.clone().into_bytes(), vec![b'I'; 100]);
+        // A confident R2 call fixes R1[70]; a confident R1 call fixes R2[60].
+        a_err[70] = flip(a_err[70]) as u8;
+        qa[70] = b'#';
+        b_err[60] = flip(b_err[60]) as u8;
+        qb[60] = b'+'; // Q10
+        let s = |v: &[u8]| String::from_utf8(v.to_vec()).unwrap();
+        r1.push_str(&format!("@p{i}/1\n{}\n+\n{}\n", s(&a_err), s(&qa)));
+        r2.push_str(&format!("@p{i}/2\n{}\n+\n{}\n", s(&b_err), s(&qb)));
+        truth.push((a, b));
+    }
+    let p1 = write(d.path(), "c_R1.fq", &r1);
+    let p2 = write(d.path(), "c_R2.fq", &r2);
+    let cfg = with_outputs(d.path(), ProcessConfig { correction: true, ..Default::default() });
+    let (a, b) = analyze_pair(p1.to_str().unwrap(), p2.to_str().unwrap(), &cfg).unwrap();
+    assert_eq!((a.trim.bases_corrected, a.trim.reads_corrected), (300, 300));
+    assert_eq!((b.trim.bases_corrected, b.trim.reads_corrected), (300, 300));
+    let o1 = fastq_records(&read_output(&d.path().join("o1.fq")));
+    let o2 = fastq_records(&read_output(&d.path().join("o2.fq")));
+    assert_eq!(o1.len(), 300);
+    for (k, (a, b)) in truth.iter().enumerate() {
+        assert_eq!(&o1[k].1, a, "R1 of pair {k} corrected");
+        assert_eq!(&o2[k].1, b, "R2 of pair {k} corrected");
+        assert!(o1[k].2.bytes().all(|q| q == b'I'), "corrected base takes the confident quality");
+    }
+    // Raw statistics still describe the input (300 Q2 + 300 Q10 calls).
+    let raw = a.before_trim.as_deref().unwrap();
+    assert_eq!(raw.quality_sum, 300 * (99 * 40 + 2));
+    assert_eq!(a.quality_sum, 300 * 100 * 40);
+
+    // Without --correction nothing changes.
+    let cfg = with_outputs(d.path(), ProcessConfig { trim_adapters: true, ..Default::default() });
+    let (a, _) = analyze_pair(p1.to_str().unwrap(), p2.to_str().unwrap(), &cfg).unwrap();
+    assert_eq!(a.trim.bases_corrected, 0);
+    assert_eq!(
+        fastq_records(&read_output(&d.path().join("o1.fq")))[0].1.as_bytes()[70],
+        r1.lines().nth(1).unwrap().as_bytes()[70]
+    );
+}
+
+#[test]
+fn dedup_keeps_the_first_copy_whatever_the_thread_count() {
+    let d = tmp();
+    let mut text = String::new();
+    let mut first: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // 20 000 reads over 8 000 distinct sequences, in scrambled order.
+    for i in 0..20_000u64 {
+        let k = (i.wrapping_mul(2_654_435_761) >> 3) % 8_000;
+        let name = format!("r{i}");
+        if seen.insert(k) {
+            first.push(name.clone());
+        }
+        text.push_str(&format!("@{name}\n{}\n+\n{}\n", dna(k + 1, 80), "I".repeat(80)));
+    }
+    let input = write(d.path(), "dups.fq", &text);
+    let run = |threads, out: &str| {
+        let cfg = ProcessConfig {
+            dedup: true,
+            trim_output: true,
+            out1: Some(d.path().join(out).to_str().unwrap().into()),
+            ..Default::default()
+        };
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| analyze_file(input.to_str().unwrap(), &cfg).unwrap())
+    };
+    let (s1, s4) = (run(1, "t1.fq"), run(4, "t4.fq"));
+    for s in [&s1, &s4] {
+        assert_eq!(s.read_count, seen.len() as u64);
+        assert_eq!(s.filter.duplicate, 20_000 - seen.len() as u64);
+        assert_eq!(s.before_trim.as_deref().unwrap().read_count, 20_000);
+    }
+    let out1 = read_output(&d.path().join("t1.fq"));
+    assert_eq!(out1, read_output(&d.path().join("t4.fq")), "output independent of threads");
+    let names: Vec<String> = fastq_records(&out1).into_iter().map(|r| r.0).collect();
+    assert_eq!(names, first, "first occurrences kept, in input order");
+
+    // The in-memory (browser) path agrees.
+    let cfg = ProcessConfig { dedup: true, trim_output: true, ..Default::default() };
+    let (mem, out) = biofastq_a::core::process_bytes(text.as_bytes(), "dups.fq", &cfg, true).unwrap();
+    assert_eq!(mem.filter.duplicate, s1.filter.duplicate);
+    assert_eq!(String::from_utf8(out.unwrap()).unwrap(), out1);
+}
+
+#[test]
+fn paired_dedup_needs_both_mates_identical() {
+    let d = tmp();
+    let (mut r1, mut r2) = (String::new(), String::new());
+    let q = "I".repeat(60);
+    let (x, y, z) = (dna(1, 60), dna(2, 60), dna(3, 60));
+    for (i, (a, b)) in [(&x, &y), (&x, &y), (&x, &z), (&y, &x), (&x, &y)].into_iter().enumerate() {
+        r1.push_str(&format!("@p{i}/1\n{a}\n+\n{q}\n"));
+        r2.push_str(&format!("@p{i}/2\n{b}\n+\n{q}\n"));
+    }
+    let p1 = write(d.path(), "d_R1.fq", &r1);
+    let p2 = write(d.path(), "d_R2.fq", &r2);
+    let cfg = with_outputs(d.path(), ProcessConfig { dedup: true, ..Default::default() });
+    let (a, b) = analyze_pair(p1.to_str().unwrap(), p2.to_str().unwrap(), &cfg).unwrap();
+    assert_eq!((a.read_count, b.read_count), (3, 3));
+    assert_eq!((a.filter.duplicate, b.filter.duplicate), (2, 2));
+    assert_eq!(a.pair.as_ref().unwrap().pairs_passed, 3);
+    let names: Vec<String> = fastq_records(&read_output(&d.path().join("o2.fq"))).into_iter().map(|r| r.0).collect();
+    assert_eq!(names, ["p0/2", "p2/2", "p3/2"]);
+}
+
+#[test]
+fn umi_from_read1_moves_into_both_names() {
+    let d = tmp();
+    let (mut r1, mut r2) = (String::new(), String::new());
+    for i in 0..50u64 {
+        let umi = dna(i + 100, 8);
+        let insert = dna(i + 200, 90);
+        r1.push_str(&format!("@m{i} 1:N:0:ACGT\n{umi}TT{insert}\n+\n{}\n", "I".repeat(100)));
+        r2.push_str(&format!("@m{i} 2:N:0:ACGT\n{}\n+\n{}\n", dna(i + 300, 100), "I".repeat(100)));
+    }
+    let p1 = write(d.path(), "u_R1.fq", &r1);
+    let p2 = write(d.path(), "u_R2.fq", &r2);
+    let umi = biofastq_a::types::UmiConfig::parse("read1:8:2").unwrap();
+    let cfg = with_outputs(d.path(), ProcessConfig { umi: Some(umi), ..Default::default() });
+    let (a, b) = analyze_pair(p1.to_str().unwrap(), p2.to_str().unwrap(), &cfg).unwrap();
+    assert_eq!((a.trim.umi_extracted, b.trim.umi_extracted), (50, 50));
+    assert_eq!(a.max_length, 90, "UMI and spacer removed from R1");
+    assert_eq!(b.max_length, 100, "R2 untouched");
+    let o1 = fastq_records(&read_output(&d.path().join("o1.fq")));
+    let o2 = fastq_records(&read_output(&d.path().join("o2.fq")));
+    for i in 0..50usize {
+        let umi = dna(i as u64 + 100, 8);
+        assert_eq!(o1[i].0, format!("m{i}:UMI_{umi} 1:N:0:ACGT"));
+        assert_eq!(o2[i].0, format!("m{i}:UMI_{umi} 2:N:0:ACGT"));
+        assert_eq!(o1[i].1, dna(i as u64 + 200, 90));
+        assert_eq!(o1[i].2.len(), 90);
+    }
+}
+
+#[test]
+fn umi_from_the_index_separates_duplicates() {
+    let d = tmp();
+    let seq = dna(9, 70);
+    let q = "I".repeat(70);
+    let text: String = ["AAAA", "CCCC", "AAAA"]
+        .iter()
+        .enumerate()
+        .map(|(i, ix)| format!("@x{i} 1:N:0:{ix}\n{seq}\n+\n{q}\n"))
+        .collect();
+    let input = write(d.path(), "ix.fq", &text);
+    let umi = biofastq_a::types::UmiConfig::parse("index").unwrap();
+    let cfg = ProcessConfig {
+        umi: Some(umi),
+        dedup: true,
+        trim_output: true,
+        out1: Some(d.path().join("o.fq").to_str().unwrap().into()),
+        ..Default::default()
+    };
+    let s = analyze_file(input.to_str().unwrap(), &cfg).unwrap();
+    assert_eq!(s.read_count, 2, "same sequence, different UMI: both kept");
+    assert_eq!(s.filter.duplicate, 1);
+    let names: Vec<String> = fastq_records(&read_output(&d.path().join("o.fq"))).into_iter().map(|r| r.0).collect();
+    assert_eq!(names, ["x0:UMI_AAAA 1:N:0:AAAA", "x1:UMI_CCCC 1:N:0:CCCC"]);
+    assert_eq!(s.max_length, 70, "index UMIs leave the read untouched");
+}

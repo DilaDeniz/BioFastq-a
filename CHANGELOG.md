@@ -11,7 +11,8 @@ All notable changes to BioFastq-A are documented here.
 v2.4.0 rebuilds the analysis on one shared core used by both the command-line tool and the browser build, so both
 produce identical results. QC is 1.8–2.3× faster and trimming 3.8× faster than v2.3.1. Reports are correct in QC-only
 mode. The release adds paired-end insert-size analysis, broader input support (bzip2, xz, zstd, stdin, Phred+64),
-new QC modules and filters, TSV output, a CI quality gate, browser-side trimming, and CI/release automation.
+new QC modules and filters, overlap base correction, duplicate removal and UMI extraction, TSV output, a CI quality
+gate, browser-side trimming, and CI/release automation.
 
 ### Breaking changes
 
@@ -31,6 +32,16 @@ new QC modules and filters, TSV output, a CI quality gate, browser-side trimming
 - **Paired-end:** `--paired` pairs many files by name. Insert-size histogram and overlap rate from R1/R2
   alignment; overlap-based adapter trimming (`--overlap-len`, `--overlap-diff`); pairs are kept or dropped together;
   per-mate statistics.
+- **Read processing:**
+  - `--correction` (paired-end): inside the R1/R2 overlap, a base call with Phred ≤ 15 that disagrees with a
+    Phred ≥ 30 call on the mate is replaced by the confident call. Raw statistics still describe the input reads.
+  - `--dedup`: exact duplicate removal for single reads and pairs. The first copy is kept and the result does not
+    depend on the thread count. Counted as `Duplicate (--dedup)` among the filter reasons. On NA12878 pairs it
+    removes the same 9.2 % of pairs as fastp's `--dedup`, using about 0.4 GB of memory where fastp uses about 5 GB.
+  - `--umi read1:LEN[:SKIP] | read2:LEN[:SKIP] | index` with `--umi-prefix`: moves a UMI into the read name
+    (`name:UMI_ACGT`, keeping `/1` `/2` mate suffixes last), removing it and an optional spacer from the read. For
+    pairs, both mates get the UMI.
+  - Reported in the trimming section of the HTML/JSON reports and in the terminal summary.
 - **QC modules:** per-position adapter content curves and per-adapter counts (MGI/DNBSEQ adapters added);
   5-mer observed/expected enrichment; expected-errors distribution; error-weighted mean quality; Q10 base fraction;
   duplication-level histogram; GC deviation from the fitted normal; Illumina header metadata (instrument, run,
@@ -48,7 +59,8 @@ new QC modules and filters, TSV output, a CI quality gate, browser-side trimming
   duplication.
 - **Browser build** (docs/): now the shared core compiled to WebAssembly. Adds gzip input, trimming with download
   of the processed reads, HTML/JSON/TSV/MultiQC downloads, presets, a multi-file queue running in a Web Worker,
-  the equivalent CLI command line, and dark mode. A JavaScript `Analysis` API is exported.
+  the equivalent CLI command line, duplicate removal and UMI extraction, and dark mode. A JavaScript `Analysis` API
+  is exported.
 - **Library:** `biofastq_a` is usable as a Rust crate (`engine::analyze_file`, `engine::analyze_pair`,
   `core::analyze_bytes`). The analysis core builds without the native feature.
 
@@ -86,8 +98,8 @@ new QC modules and filters, TSV output, a CI quality gate, browser-side trimming
     CLI/browser parity check, and the Docker image.
   - Release workflow: binaries for 6 targets with checksums, a GitHub release from the changelog, and a GHCR image.
   - Dependabot.
-- Tests: 74 Rust tests (unit, engine and CLI end-to-end, all checked against independently computed reference
-  values), plus the JavaScript parity check.
+- Tests: 88 Rust tests (unit, engine and CLI end-to-end, all checked against independently computed reference
+  values), plus the JavaScript parity check, which runs the CLI with the command line the browser generates.
 - `benchmark.sh` is reproducible and opt-in: it no longer runs `git pull` or installs software.
 - Dockerfile: the dependency-caching stub no longer matched the library + binary layout. It now uses BuildKit
   cache mounts, and the image is built and smoke-tested in CI.

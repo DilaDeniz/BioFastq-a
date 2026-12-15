@@ -460,6 +460,9 @@ fn trim_table(f: &FileStats) -> String {
         ("Poly-G trimmed reads", t.poly_g_trimmed),
         ("Poly-X trimmed reads", t.poly_x_trimmed),
         ("Quality-trimmed reads", t.quality_trimmed),
+        ("Reads with corrected bases (paired)", t.reads_corrected),
+        ("Bases corrected from the mate (paired)", t.bases_corrected),
+        ("Reads with UMI moved to the name", t.umi_extracted),
     ];
     let mut s = String::from("<table class=\"t\"><tbody>");
     for (name, v) in rows.iter().filter(|r| r.1 > 0) {

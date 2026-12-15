@@ -205,6 +205,60 @@ pub struct ProcessConfig {
     /// Paired-end overlap detection: minimum overlap and maximum mismatches.
     pub overlap_min_len: usize,
     pub overlap_max_mismatch: usize,
+    /// Paired-end: correct mismatches in the R1/R2 overlap from the higher-quality mate.
+    pub correction: bool,
+    /// Remove exact duplicates of reads (pairs) seen earlier in the input.
+    pub dedup: bool,
+    /// Move a unique molecular identifier into the read name.
+    pub umi: Option<UmiConfig>,
+}
+
+/// Where a UMI is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UmiLoc {
+    /// The first bases of R1 (removed from the read).
+    Read1,
+    /// The first bases of R2 (removed from the read).
+    Read2,
+    /// The index sequence at the end of an Illumina header comment.
+    Index,
+}
+
+/// UMI extraction settings (`--umi LOC:LEN`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UmiConfig {
+    pub loc: UmiLoc,
+    /// UMI length (ignored for `Index`, which uses the whole index).
+    pub len: usize,
+    /// Bases removed after the UMI (spacer), read locations only.
+    pub skip: usize,
+    /// Text placed before the UMI in the read name: `name:PREFIX_UMI`.
+    pub prefix: String,
+}
+
+impl UmiConfig {
+    /// Parse `read1:8`, `read2:12`, `index` (optionally `read1:8:2` with a 2-base spacer).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut it = spec.split(':');
+        let loc = match it.next().unwrap_or("").to_ascii_lowercase().as_str() {
+            "read1" | "r1" => UmiLoc::Read1,
+            "read2" | "r2" => UmiLoc::Read2,
+            "index" | "index1" => UmiLoc::Index,
+            other => return Err(format!("unknown UMI location '{other}' (use read1:LEN, read2:LEN or index)")),
+        };
+        let num = |v: Option<&str>, what: &str| -> Result<usize, String> {
+            v.map(|x| x.parse::<usize>().map_err(|_| format!("UMI {what} '{x}' is not a number"))).unwrap_or(Ok(0))
+        };
+        let len = num(it.next(), "length")?;
+        let skip = num(it.next(), "spacer")?;
+        if it.next().is_some() {
+            return Err(format!("invalid UMI specification '{spec}'"));
+        }
+        if loc != UmiLoc::Index && !(1..=100).contains(&len) {
+            return Err("UMI length must be between 1 and 100 (e.g. --umi read1:8)".into());
+        }
+        Ok(Self { loc, len, skip, prefix: "UMI".into() })
+    }
 }
 
 impl Default for ProcessConfig {
@@ -243,6 +297,9 @@ impl Default for ProcessConfig {
             phred: PhredMode::Auto,
             overlap_min_len: 30,
             overlap_max_mismatch: 5,
+            correction: false,
+            dedup: false,
+            umi: None,
         }
     }
 }
@@ -266,6 +323,9 @@ impl ProcessConfig {
             || self.max_expected_errors.is_some()
             || self.max_length.is_some()
             || self.min_length.is_some()
+            || self.correction
+            || self.dedup
+            || self.umi.is_some()
     }
 
     pub fn effective_min_length(&self) -> u64 {
@@ -288,6 +348,8 @@ pub enum FilterReason {
     LowComplexity,
     /// Paired-end: this mate passed but its partner did not.
     MateFiltered,
+    /// An identical read (pair) occurred earlier in the input (`--dedup`).
+    Duplicate,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -299,6 +361,7 @@ pub struct FilterStats {
     pub too_many_expected_errors: u64,
     pub low_complexity: u64,
     pub mate_filtered: u64,
+    pub duplicate: u64,
 }
 
 impl FilterStats {
@@ -311,6 +374,7 @@ impl FilterStats {
             FilterReason::TooManyExpectedErrors => self.too_many_expected_errors += 1,
             FilterReason::LowComplexity => self.low_complexity += 1,
             FilterReason::MateFiltered => self.mate_filtered += 1,
+            FilterReason::Duplicate => self.duplicate += 1,
         }
     }
     pub fn merge(&mut self, o: &FilterStats) {
@@ -321,6 +385,7 @@ impl FilterStats {
         self.too_many_expected_errors += o.too_many_expected_errors;
         self.low_complexity += o.low_complexity;
         self.mate_filtered += o.mate_filtered;
+        self.duplicate += o.duplicate;
     }
     pub fn total(&self) -> u64 {
         self.too_short
@@ -330,6 +395,7 @@ impl FilterStats {
             + self.too_many_expected_errors
             + self.low_complexity
             + self.mate_filtered
+            + self.duplicate
     }
     pub fn rows(&self) -> Vec<(&'static str, u64)> {
         vec![
@@ -340,6 +406,7 @@ impl FilterStats {
             ("Too many expected errors", self.too_many_expected_errors),
             ("Low complexity", self.low_complexity),
             ("Mate filtered (paired)", self.mate_filtered),
+            ("Duplicate (--dedup)", self.duplicate),
         ]
     }
 }
@@ -357,6 +424,12 @@ pub struct TrimStats {
     pub quality_trimmed: u64,
     /// Paired-end: reads cut to the insert size found by R1/R2 overlap.
     pub overlap_trimmed: u64,
+    /// Reads whose name received a UMI (`--umi`).
+    pub umi_extracted: u64,
+    /// Paired-end: bases changed by overlap correction (`--correction`).
+    pub bases_corrected: u64,
+    /// Paired-end: reads with at least one corrected base.
+    pub reads_corrected: u64,
 }
 
 impl TrimStats {
@@ -369,6 +442,9 @@ impl TrimStats {
         self.poly_x_trimmed += o.poly_x_trimmed;
         self.quality_trimmed += o.quality_trimmed;
         self.overlap_trimmed += o.overlap_trimmed;
+        self.umi_extracted += o.umi_extracted;
+        self.bases_corrected += o.bases_corrected;
+        self.reads_corrected += o.reads_corrected;
     }
 }
 

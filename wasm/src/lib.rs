@@ -21,7 +21,7 @@ use wasm_bindgen::prelude::*;
 
 use biofastq_a::core::process_bytes;
 use biofastq_a::report::{self, ReportMeta};
-use biofastq_a::types::{parse_adapter, FeatureFlags, FileStats, PhredMode, ProcessConfig};
+use biofastq_a::types::{parse_adapter, FeatureFlags, FileStats, PhredMode, ProcessConfig, UmiConfig, UmiLoc};
 
 #[wasm_bindgen]
 extern "C" {
@@ -72,7 +72,9 @@ impl Analysis {
     /// | `trimFront`, `trimTail` | same | integer |
     /// | `minLength`, `maxLength`, `minQuality`, `maxN` | same | integer |
     /// | `maxEe`, `lowComplexity` | `--max-ee`, `--low-complexity` | number |
-    /// | `noKmer`, `noDup`, `noOverrep`, `noAdapters`, `noTiles` | `--no-*` | bool |
+    /// | `dedup` | `--dedup` (keep the first copy of identical reads) | bool |
+    /// | `umi`, `umiPrefix` | `--umi` (`"read1:8"`, `"read1:8:2"`, `"index"`), `--umi-prefix` | string |
+    /// | `noKmer`, `noDup`, `noOverrep`, `noAdapters`, `noTiles` | `--no-kmer`, `--no-duplication`, `--no-overrep`, `--no-adapter`, `--no-per-tile` | bool |
     #[wasm_bindgen(constructor)]
     pub fn new(data: &[u8], filename: &str, options: &str) -> Result<Analysis, JsError> {
         let t0 = js_sys::Date::now();
@@ -283,6 +285,9 @@ pub fn parse_options(options: &str, filename: &str) -> Result<(ProcessConfig, St
         "maxN",
         "maxEe",
         "lowComplexity",
+        "dedup",
+        "umi",
+        "umiPrefix",
         "noKmer",
         "noDup",
         "noOverrep",
@@ -435,13 +440,42 @@ pub fn parse_options(options: &str, filename: &str) -> Result<(ProcessConfig, St
         cfg.low_complexity_pct = Some(p);
         args.push(format!("--low-complexity {p}"));
     }
+    if flag("dedup") {
+        cfg.dedup = true;
+        cfg.trim_output = true;
+        args.push("--dedup".into());
+    }
+    let text = |k: &str| -> Result<Option<&str>, String> {
+        match o.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v.as_str().map(Some).ok_or_else(|| format!("option '{k}' must be a string")),
+        }
+    };
+    if let Some(spec) = text("umi")?.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut u = UmiConfig::parse(spec)?;
+        if u.loc == UmiLoc::Read2 {
+            return Err("umi 'read2' needs paired-end input, which the browser build does not take".into());
+        }
+        args.push(format!("--umi {}", shell_quote(spec)));
+        if let Some(p) = text("umiPrefix")? {
+            if !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                return Err("umiPrefix may only contain letters, digits, '_' and '-'".into());
+            }
+            if p != u.prefix {
+                args.push(format!("--umi-prefix {}", if p.is_empty() { "''".into() } else { p.to_string() }));
+            }
+            u.prefix = p.to_string();
+        }
+        cfg.umi = Some(u);
+        cfg.trim_output = true;
+    }
     let mut flags = FeatureFlags::default();
     for (key, cli, slot) in [
         ("noKmer", "--no-kmer", &mut flags.kmer_analysis),
-        ("noDup", "--no-dup", &mut flags.duplication_check),
+        ("noDup", "--no-duplication", &mut flags.duplication_check),
         ("noOverrep", "--no-overrep", &mut flags.overrep_sequences),
-        ("noAdapters", "--no-adapters", &mut flags.adapter_detection),
-        ("noTiles", "--no-tiles", &mut flags.per_tile_quality),
+        ("noAdapters", "--no-adapter", &mut flags.adapter_detection),
+        ("noTiles", "--no-per-tile", &mut flags.per_tile_quality),
     ] {
         if flag(key) {
             *slot = false;
@@ -495,5 +529,24 @@ mod tests {
         assert!(parse_options(r#"{"adapters":["ACG"]}"#, "a.fq").is_err());
         assert!(parse_options(r#"{"minLength":50,"maxLength":10}"#, "a.fq").is_err());
         assert!(parse_options("[1]", "a.fq").is_err());
+        assert!(parse_options(r#"{"umi":"read2:8"}"#, "a.fq").is_err());
+        assert!(parse_options(r#"{"umi":"read1:8","umiPrefix":"a b"}"#, "a.fq").is_err());
+    }
+
+    #[test]
+    fn dedup_umi_and_module_switches() {
+        let (cfg, cmd) = parse_options(
+            r#"{"dedup":true,"umi":"read1:8:2","umiPrefix":"","noDup":true,"noAdapters":true,"noTiles":true}"#,
+            "a.fq",
+        )
+        .unwrap();
+        assert!(cfg.dedup && cfg.processing_active());
+        let u = cfg.umi.unwrap();
+        assert_eq!((u.loc, u.len, u.skip, u.prefix.as_str()), (UmiLoc::Read1, 8, 2, ""));
+        assert!(!cfg.flags.duplication_check && !cfg.flags.adapter_detection && !cfg.flags.per_tile_quality);
+        assert_eq!(
+            cmd,
+            "biofastq-a a.fq --dedup --umi read1:8:2 --umi-prefix '' --no-duplication --no-adapter --no-per-tile"
+        );
     }
 }

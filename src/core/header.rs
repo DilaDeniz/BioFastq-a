@@ -30,6 +30,31 @@ fn parse_u32(b: &[u8]) -> Option<u32> {
     Some(v)
 }
 
+/// Write `id` to `out` with `:PREFIX_UMI` appended to the read name (the part
+/// before the first whitespace). A trailing `/1` or `/2` mate suffix stays at
+/// the end so mates still pair up: `r7/1 x` → `r7:UMI_ACGT/1 x`.
+pub fn append_umi(id: &[u8], prefix: &str, umi: &[u8], out: &mut Vec<u8>) {
+    let (name, comment) = split_name(id);
+    let (base, mate) = match name {
+        [.., b'/', b'1' | b'2'] => name.split_at(name.len() - 2),
+        _ => (name, &[][..]),
+    };
+    out.clear();
+    out.reserve(id.len() + prefix.len() + umi.len() + 2);
+    out.extend_from_slice(base);
+    out.push(b':');
+    if !prefix.is_empty() {
+        out.extend_from_slice(prefix.as_bytes());
+        out.push(b'_');
+    }
+    out.extend_from_slice(umi);
+    out.extend_from_slice(mate);
+    if name.len() < id.len() {
+        out.push(id[name.len()]);
+        out.extend_from_slice(comment);
+    }
+}
+
 /// Split a header into (name, comment) at the first whitespace.
 #[inline]
 pub fn split_name(id: &[u8]) -> (&[u8], &[u8]) {
@@ -66,26 +91,46 @@ pub fn parse_illumina(id: &[u8]) -> Option<IlluminaFields<'_>> {
         }
         _ => return None,
     };
-    let mut filtered = None;
-    if !comment.is_empty() {
-        let mut parts = comment.split(|&b| b == b':');
-        let _read = parts.next();
-        if let Some(f) = parts.next() {
-            filtered = match f {
-                b"Y" => Some(true),
-                b"N" => Some(false),
-                _ => None,
-            };
-            let _control = parts.next();
-            if let Some(ix) = parts.next() {
-                let ix = ix.split(|&b| b == b' ').next().unwrap_or(ix);
-                if !ix.is_empty() && ix.iter().all(|b| b.is_ascii_alphabetic() || *b == b'+') {
-                    index = Some(ix);
-                }
-            }
-        }
+    let (filtered, ix) = casava_comment(comment);
+    if ix.is_some() {
+        index = ix;
     }
     Some(IlluminaFields { lane, tile, filtered, index })
+}
+
+/// Chastity flag and index of a CASAVA 1.8 comment (`1:N:0:ACGTACGT+TTGCAAGC`).
+fn casava_comment(comment: &[u8]) -> (Option<bool>, Option<&[u8]>) {
+    let mut parts = comment.split(|&b| b == b':');
+    let _read = parts.next();
+    let Some(f) = parts.next() else { return (None, None) };
+    let filtered = match f {
+        b"Y" => Some(true),
+        b"N" => Some(false),
+        _ => None,
+    };
+    let _control = parts.next();
+    let index = parts
+        .next()
+        .map(|ix| ix.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(ix))
+        .filter(|ix| filtered.is_some() && !ix.is_empty() && ix.iter().all(|b| b.is_ascii_alphabetic() || *b == b'+'));
+    (filtered, index)
+}
+
+/// Index (barcode) sequence of a read, whatever the shape of its name: the
+/// fourth field of a CASAVA 1.8 comment (`r1 1:N:0:ACGT`) or a pre-1.8
+/// `#ACGT/1` suffix. Used as the UMI with `--umi index`.
+pub fn read_index(id: &[u8]) -> Option<&[u8]> {
+    if let Some(f) = parse_illumina(id) {
+        return f.index;
+    }
+    let (name, comment) = split_name(id);
+    if let (_, Some(ix)) = casava_comment(comment) {
+        return Some(ix);
+    }
+    let p = name.iter().rposition(|&b| b == b'#')?;
+    let rest = &name[p + 1..];
+    let ix = &rest[..rest.iter().position(|&b| b == b'/').unwrap_or(rest.len())];
+    (!ix.is_empty() && ix != b"0" && ix.iter().all(|b| b.is_ascii_alphabetic() || *b == b'+')).then_some(ix)
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -211,6 +256,27 @@ mod tests {
         assert_eq!(f.index.unwrap(), b"ACGTACGT+TTGCAAGC");
         assert!(parse_illumina(b"SIM:1:FC:1:1:32:100").is_some());
         assert!(parse_illumina(b"read1").is_none());
+    }
+
+    #[test]
+    fn index_of_any_read_name() {
+        assert_eq!(read_index(b"x 1:N:0:ACGT+TTGC").unwrap(), b"ACGT+TTGC");
+        assert_eq!(read_index(b"A00123:8:HFWV:2:1101:1000:2000 1:N:0:GGCC").unwrap(), b"GGCC");
+        assert_eq!(read_index(b"read7#ATCACG/1").unwrap(), b"ATCACG");
+        assert_eq!(read_index(b"read7 1:N:0:12"), None);
+        assert_eq!(read_index(b"read7#0/1"), None);
+        assert_eq!(read_index(b"read7"), None);
+    }
+
+    #[test]
+    fn umi_goes_into_the_read_name() {
+        let mut out = Vec::new();
+        append_umi(b"r7 1:N:0:ACGT", "UMI", b"GGTT", &mut out);
+        assert_eq!(out, b"r7:UMI_GGTT 1:N:0:ACGT");
+        append_umi(b"r7/2", "UMI", b"GGTT", &mut out);
+        assert_eq!(out, b"r7:UMI_GGTT/2");
+        append_umi(b"r7\tx", "", b"AC", &mut out);
+        assert_eq!(out, b"r7:AC\tx");
     }
 
     #[test]

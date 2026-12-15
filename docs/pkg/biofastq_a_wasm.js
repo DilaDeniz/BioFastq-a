@@ -111,7 +111,9 @@ export class Analysis {
      * | `trimFront`, `trimTail` | same | integer |
      * | `minLength`, `maxLength`, `minQuality`, `maxN` | same | integer |
      * | `maxEe`, `lowComplexity` | `--max-ee`, `--low-complexity` | number |
-     * | `noKmer`, `noDup`, `noOverrep`, `noAdapters`, `noTiles` | `--no-*` | bool |
+     * | `dedup` | `--dedup` (keep the first copy of identical reads) | bool |
+     * | `umi`, `umiPrefix` | `--umi` (`"read1:8"`, `"read1:8:2"`, `"index"`), `--umi-prefix` | string |
+     * | `noKmer`, `noDup`, `noOverrep`, `noAdapters`, `noTiles` | `--no-kmer`, `--no-duplication`, `--no-overrep`, `--no-adapter`, `--no-per-tile` | bool |
      * @param {Uint8Array | number[]} data
      * @param {string} filename
      * @param {string} options

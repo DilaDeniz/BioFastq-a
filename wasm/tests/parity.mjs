@@ -1,5 +1,7 @@
 // End-to-end parity check: the WebAssembly build must produce the same JSON
-// report as the native CLI for the same input and options.
+// report and processed reads as the native CLI. The CLI is run with the
+// command line the browser build generates for the options (the page's
+// "copy CLI command"), so that command is checked too.
 //
 //   node wasm/tests/parity.mjs <pkg-dir> <biofastq-a binary> <input.fastq[.gz]>...
 import { execFileSync } from 'node:child_process';
@@ -16,13 +18,38 @@ const pkg = path.resolve(pkgDir);
 const wasm = await import(path.join(pkg, 'biofastq_a_wasm.js'));
 await wasm.default({ module_or_path: fs.readFileSync(path.join(pkg, 'biofastq_a_wasm_bg.wasm')) });
 
-// [options for the browser build, equivalent CLI flags]
+// Options for the browser build.
 const CASES = [
-  [{}, []],
-  [{ trim: true, polyG: 10, cutRight: true, minLength: 30 }, ['--trim', '--poly-g', '10', '--cut-right', '--min-length', '30']],
-  [{ maxEe: 2, lowComplexity: 30, noKmer: true }, ['--max-ee', '2', '--low-complexity', '30', '--no-kmer']],
-  [{ maxReads: 250, phred: 33 }, ['--max-reads', '250', '--phred33']],
+  {},
+  { trim: true, polyG: 10, cutRight: true, minLength: 30 },
+  { maxEe: 2, lowComplexity: 30, noKmer: true },
+  { maxReads: 250, phred: 33 },
+  { dedup: true, noAdapters: true, noTiles: true },
+  { umi: 'read1:6:1', umiPrefix: 'RX', dedup: true, qualityTrim: 20, noDup: true },
 ];
+
+// Split a POSIX-shell command line as produced by the browser build
+// (words separated by spaces, single quotes, '\'' for a literal quote).
+function shellSplit(cmd) {
+  const words = [];
+  let cur = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (c === "'") {
+      const end = cmd.indexOf("'", i + 1);
+      cur = (cur ?? '') + cmd.slice(i + 1, end);
+      i = end;
+    } else if (c === '\\') {
+      cur = (cur ?? '') + cmd[++i];
+    } else if (c === ' ') {
+      if (cur !== null) words.push(cur);
+      cur = null;
+    } else cur = (cur ?? '') + c;
+  }
+  if (cur !== null) words.push(cur);
+  return words;
+}
+
 // Fields that legitimately differ between two runs.
 const VOLATILE = new Set(['generated', 'elapsed_seconds', 'processing_seconds', 'processing_time_seconds', 'command', 'trim_output_path', 'output_file']);
 
@@ -52,24 +79,29 @@ function diff(a, b, at = '$', out = []) {
 let failed = 0;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bfq-parity-'));
 for (const input of inputs) {
-  for (const [opts, flags] of CASES) {
+  for (const opts of CASES) {
+    const a = new wasm.Analysis(fs.readFileSync(input), input, JSON.stringify(opts));
+    const web = JSON.parse(a.json());
+    const words = shellSplit(a.command);
+    if (words[0] !== 'biofastq-a' || words[1] !== input) throw new Error(`unexpected command: ${a.command}`);
+    const flags = words.slice(2);
+    const hasOutput = a.hasOutput();
+
     const out = fs.mkdtempSync(path.join(tmp, 'run-'));
-    const procFlags = opts.trim ? ['--out1', path.join(out, 'trimmed.fastq.gz')] : [];
+    const procFlags = hasOutput ? ['--out1', path.join(out, 'trimmed.fastq.gz')] : [];
     execFileSync(bin, [input, '--headless', '-q', '--no-html', '-o', out, ...flags, ...procFlags], { stdio: 'inherit' });
     const jsonFile = fs.readdirSync(out).find((f) => f.endsWith('_report.json'));
     const cli = JSON.parse(fs.readFileSync(path.join(out, jsonFile), 'utf8'));
 
-    const a = new wasm.Analysis(fs.readFileSync(input), input, JSON.stringify(opts));
-    const web = JSON.parse(a.json());
     let outputNote = '';
-    if (opts.trim) {
+    if (hasOutput) {
       const zlib = await import('node:zlib');
       const cliReads = zlib.gunzipSync(fs.readFileSync(path.join(out, 'trimmed.fastq.gz')));
       const webReads = Buffer.from(a.outputPlain());
       if (!cliReads.equals(webReads)) {
         failed++;
-        outputNote = ' (trimmed reads differ!)';
-      } else outputNote = ` (trimmed reads identical, ${webReads.length} bytes)`;
+        outputNote = ' (processed reads differ!)';
+      } else outputNote = ` (processed reads identical, ${webReads.length} bytes)`;
     }
     a.free();
 

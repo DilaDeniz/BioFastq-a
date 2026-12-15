@@ -3,6 +3,7 @@
 pub mod accum;
 pub mod adapters;
 pub mod analyzer;
+pub mod dedup;
 pub mod fastq;
 pub mod header;
 pub mod hll;
@@ -121,10 +122,16 @@ pub fn process_bytes(
     let mut acc = FileAccumulator::new(&an);
     let write_output = collect_output && cfg.processing_active();
     let mut output = write_output.then(Vec::new);
+    let dups: Vec<bool> = if an.processing && cfg.dedup {
+        dedup::Deduper::new().mark(spans.iter().map(|s| Some(an.dedup_key(&s.get(&store)))))
+    } else {
+        vec![false; spans.len()]
+    };
     let mut index = 0u64;
-    for chunk in spans.chunks(4096) {
+    for (chunk, dups) in spans.chunks(4096).zip(dups.chunks(4096)) {
         let ctx = acc.ctx(index, long_read, write_output);
-        let out = acc.absorb(an.process_chunk(ctx, chunk.iter().map(|s| s.get(&store))));
+        let records = chunk.iter().map(|s| s.get(&store)).zip(dups.iter().copied());
+        let out = acc.absorb(an.process_chunk_marked(ctx, records));
         if let Some(o) = output.as_mut() {
             o.extend_from_slice(&out);
         }

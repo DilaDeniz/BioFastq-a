@@ -343,6 +343,19 @@ fn print_file_summary(f: &FileStats, color: bool) {
         if !reasons.is_empty() {
             rows.push(("Filtered", reasons.join(" · ")));
         }
+        if f.trim.bases_corrected > 0 {
+            rows.push((
+                "Corrected",
+                format!(
+                    "{} bases in {} reads (R1/R2 overlap)",
+                    format_number(f.trim.bases_corrected),
+                    format_number(f.trim.reads_corrected)
+                ),
+            ));
+        }
+        if f.trim.umi_extracted > 0 {
+            rows.push(("UMI", format!("{} reads tagged in the read name", format_number(f.trim.umi_extracted))));
+        }
     }
     if let (Some(p), Some(1)) = (&f.pair, f.mate) {
         let ins = p

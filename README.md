@@ -21,7 +21,7 @@ One self-contained binary · no Java, no Python · also runs [in the browser](ht
 BioFastq-A reads FASTQ or FASTA (plain, gzip/BGZF, bzip2, xz, zstd or stdin) and in a single pass:
 
 - computes the FastQC module set with pass/warn/fail calls, plus N50/N90, expected errors, k-mer enrichment, Illumina tile/lane/barcode statistics, paired-end insert sizes and ONT run statistics;
-- optionally trims and filters the reads (adapters, paired-end overlap, poly-G/X, sliding-window and per-base quality, hard trims, length, N, mean quality, expected errors, complexity), reporting statistics both before and after;
+- optionally trims and filters the reads (adapters, paired-end overlap, poly-G/X, sliding-window and per-base quality, hard trims, length, N, mean quality, expected errors, complexity), corrects bases in the R1/R2 overlap, removes duplicates and moves UMIs into read names, reporting statistics both before and after;
 - writes a self-contained interactive HTML report, JSON (schema v2), a TSV summary and MultiQC custom content, and suggests trimming options from what it found;
 - shows a live terminal dashboard, or a progress line in scripts.
 
@@ -118,6 +118,8 @@ biofastq-a *.fastq.gz --headless -o qc/               # batch: one report per fi
 biofastq-a R1.fq.gz --in2 R2.fq.gz --trim --poly-g    # paired-end trimming
 biofastq-a --paired *_R1_*.fq.gz *_R2_*.fq.gz -o qc/  # pair many files by name
 biofastq-a reads.fq.gz --trim --cut-right --min-length 50 --max-ee 2
+biofastq-a R1.fq.gz --in2 R2.fq.gz --trim --correction --dedup   # overlap correction + pair dedup
+biofastq-a R1.fq.gz --in2 R2.fq.gz --umi read1:8:2 --trim        # 8 bp UMI + 2 bp spacer → read names
 zcat run.fq.gz | biofastq-a - --headless              # stdin
 biofastq-a ont.fastq.gz --min-length 1000 --min-quality 10 --trim   # long reads (auto-detected)
 biofastq-a a.fq.gz b.fq.gz --compare                  # overlay samples in comparison.html
@@ -206,6 +208,10 @@ contents, not the extension.
 | `--poly-x [N]` | Trim any homopolymer tail of at least N bp (default 10). |
 | `--quality-trim Q` | Trim 3′ bases with Phred below Q. |
 | `--overlap-len N`, `--overlap-diff N` | Paired-end overlap detection: minimum overlap (default 30) and maximum mismatches (default 5). |
+| `--correction` | Paired-end: where R1 and R2 disagree inside their overlap and one call is Q≥30 while the other is Q≤15, replace the weak call with the confident one. |
+| `--umi LOC:LEN[:SKIP]` | Move a UMI into the read name (`name:UMI_ACGTACGT`): `read1:8` / `read2:8` take the first 8 bases of R1 / R2 and remove them (plus `SKIP` spacer bases); `index` uses the index of the Illumina header. In paired-end mode both mates get the UMI. |
+| `--umi-prefix TEXT` | Text before the UMI in the name (default `UMI`; empty for `name:ACGT`). |
+| `--dedup` | Remove exact duplicates: the first read (pair) with a given sequence is kept, later identical ones are dropped. With `--umi index` the UMI is part of the identity. |
 | `--min-length N`, `--max-length N` | Length limits after trimming (`--min-length` defaults to 20 when processing). |
 | `--min-quality Q` | Discard reads whose mean Phred is below Q. |
 | `--max-n N` | Discard reads with more than N uncalled bases. |
@@ -303,6 +309,7 @@ Illumina and MGI adapters are also trimmed when only their first `--adapter-min-
 
 All steps run in one pass per read, in this order:
 
+0. UMI extraction (`--umi`), then, for pairs, overlap detection and overlap base correction (`--correction`);
 1. paired-end overlap cut: when the insert is shorter than the read, both mates are cut to the insert size, which
    removes adapter read-through without needing its sequence;
 2. hard trims (`--trim-front`, `--trim-tail`);
@@ -312,7 +319,14 @@ All steps run in one pass per read, in this order:
 6. adapter clipping (`--trim`), including partial adapters at the 3′ end;
 7. poly-X tail (`--poly-x`);
 8. filters: length, N count, mean quality, expected errors, complexity. In paired-end mode a pair is kept only if
-   both mates pass.
+   both mates pass;
+9. duplicate removal (`--dedup`).
+
+`--dedup` compares 64-bit fingerprints of the raw sequence (R1 and R2 together for pairs). Duplicates are marked in
+input order before the parallel stage, so the first copy is always the one kept and the output does not depend on
+the thread count; identical reads are trimmed identically, so a kept copy is never lost to a filter while a later
+copy survives. Memory is about 16 bytes per distinct read (about 1.6 GB for 100 million distinct pairs).
+`--correction`, `--dedup` and `--umi` change the reads, so like `--trim` they write processed reads.
 
 When any processing option is given, the report's main statistics describe the processed reads and a
 before/after table shows the raw values, the trimming counts and the reasons reads were filtered.
@@ -325,9 +339,11 @@ before/after table shows the raw values, the trimming counts and the reasons rea
 report as the CLI. Nothing is uploaded; the analysis runs in a Web Worker on your machine.
 
 The browser build compiles the same analysis core as the CLI. A [parity test](wasm/tests/parity.mjs) run in CI
-checks that both produce identical JSON reports and byte-identical trimmed reads. The page also offers:
+runs the CLI with the command line the page generates and checks that both produce identical JSON reports and
+byte-identical processed reads. The page also offers:
 
-- presets and processing options (adapter, poly-G and quality trimming, length / expected-error filters, read limit);
+- presets and processing options (adapter, poly-G and quality trimming, length / expected-error filters,
+  duplicate removal, UMI extraction, read limit);
 - a download of the trimmed reads, plus the HTML, JSON, TSV and MultiQC outputs;
 - the equivalent `biofastq-a` command line, to repeat the run on a server;
 - a queue for several files and a combined TSV.

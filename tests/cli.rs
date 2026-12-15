@@ -131,3 +131,46 @@ fn poly_g_without_value_keeps_the_input_file() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(d.path().join("sample_report.json").exists());
 }
+
+#[test]
+fn read_modifying_options_need_the_right_input() {
+    for (args, msg) in [
+        (&["--correction"][..], "--correction needs paired-end input"),
+        (&["--umi", "read2:8"][..], "--umi read2 needs paired-end input"),
+        (&["--umi", "read1:0"][..], "UMI length must be between 1 and 100"),
+        (&["--umi-prefix", "X"][..], "--umi"),
+    ] {
+        let out = run(&[&[SAMPLE, "--headless", "--no-html", "--no-json"][..], args].concat());
+        assert!(!out.status.success(), "{args:?} should fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(msg),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn dedup_and_umi_write_processed_reads() {
+    let d = tempfile::tempdir().unwrap();
+    // Every record twice: the second copy is a duplicate.
+    let text = std::fs::read_to_string(SAMPLE).unwrap();
+    let input = d.path().join("twice.fastq");
+    std::fs::write(&input, format!("{text}{text}")).unwrap();
+    let o = d.path().to_str().unwrap();
+    let out = run(&[input.to_str().unwrap(), "--headless", "--no-html", "-o", o, "--dedup", "--umi", "read1:6"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let f = &json(&d.path().join("twice_report.json"))["files"][0];
+    assert_eq!(f["before_processing"]["reads"], 1400);
+    let dups = f["filtering"]["reasons"]["duplicate"].as_u64().unwrap();
+    assert!(dups >= 700, "every second copy is a duplicate: {dups}");
+    assert_eq!(f["read_count"].as_u64().unwrap() + f["filtering"]["reads_filtered"].as_u64().unwrap(), 1400);
+    assert_eq!(f["trimming"]["stats"]["umi_extracted"], f["read_count"]);
+    let mut reads = String::new();
+    use std::io::Read;
+    flate2::read::MultiGzDecoder::new(std::fs::File::open(d.path().join("twice_trimmed.fastq.gz")).unwrap())
+        .read_to_string(&mut reads)
+        .unwrap();
+    let first = reads.lines().next().unwrap();
+    assert!(first.contains(":UMI_"), "UMI in the read name: {first}");
+}

@@ -13,14 +13,17 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::core::accum::ReadStats;
 use crate::core::adapters::AdapterSet;
+use crate::core::dedup;
 use crate::core::fastq::RecordRef;
-use crate::core::header::{mate_base_name, parse_illumina, parse_ont_channel, parse_ont_start_time};
+use crate::core::header::{
+    append_umi, mate_base_name, parse_illumina, parse_ont_channel, parse_ont_start_time, read_index,
+};
 use crate::core::hll::Hll;
-use crate::core::overlap::{detect_insert, revcomp_into};
+use crate::core::overlap::{correct_overlap, detect_insert, revcomp_into};
 use crate::core::trim::{trim_record, TrimResult, STEP_ADAPTER, STEP_OVERLAP, STEP_POLY_G, STEP_POLY_X, STEP_QUALITY};
 use crate::types::{
-    FilterReason, FilterStats, ProcessConfig, TrimStats, EXACT_DUP_LIMIT, MAX_INSERT_SIZE, MAX_QUAL_VS_LEN_POINTS,
-    OVERREP_SAMPLE,
+    FilterReason, FilterStats, ProcessConfig, TrimStats, UmiConfig, UmiLoc, EXACT_DUP_LIMIT, MAX_INSERT_SIZE,
+    MAX_QUAL_VS_LEN_POINTS, OVERREP_SAMPLE,
 };
 
 /// Bytes of each read used for duplication / overrepresentation keys.
@@ -142,12 +145,41 @@ impl Analyzer {
     where
         I: IntoIterator<Item = RecordRef<'a>>,
     {
+        self.process_chunk_marked(ctx, records.into_iter().map(|r| (r, false)))
+    }
+
+    /// Like [`Self::process_chunk`], with a duplicate flag per record from a
+    /// [`Deduper`](crate::core::dedup::Deduper) run over the input in order.
+    /// A flagged record that would otherwise pass is filtered as a duplicate.
+    pub fn process_chunk_marked<'a, I>(&self, ctx: ChunkCtx, records: I) -> ChunkResult
+    where
+        I: IntoIterator<Item = (RecordRef<'a>, bool)>,
+    {
         let mut r = self.new_chunk(&ctx);
-        for (i, rec) in records.into_iter().enumerate() {
+        let umi = self.umi();
+        let mut id_buf = Vec::new();
+        for (i, (raw, dup)) in records.into_iter().enumerate() {
             let gidx = ctx.start_index + i as u64;
-            match self.prepare(&rec, None, &mut r) {
+            let mut rec = raw;
+            let mut has_umi = false;
+            if let Some(u) = umi {
+                let (code, strip) = match u.loc {
+                    UmiLoc::Read1 => (&raw.seq[..u.len.min(raw.seq.len())], u.len + u.skip),
+                    UmiLoc::Read2 => (&[][..], 0),
+                    UmiLoc::Index => (index_of(&raw).unwrap_or_default(), 0),
+                };
+                if !code.is_empty() {
+                    rec = with_umi(raw, strip, code, &u.prefix, &mut id_buf);
+                    has_umi = true;
+                }
+            }
+            match self.prepare(&raw, &rec, None, &mut r) {
                 TrimResult::Drop(reason) => r.filter.add(reason),
-                keep => self.accept(&ctx, gidx, &rec, keep, &mut r),
+                _ if dup => r.filter.add(FilterReason::Duplicate),
+                keep => {
+                    r.trim.umi_extracted += has_umi as u64;
+                    self.accept(&ctx, gidx, &rec, keep, &mut r)
+                }
             }
         }
         r
@@ -158,18 +190,51 @@ impl Analyzer {
     where
         I: IntoIterator<Item = (RecordRef<'a>, RecordRef<'a>)>,
     {
+        self.process_pair_chunk_marked(ctx, pairs.into_iter().map(|p| (p, false)))
+    }
+
+    /// Like [`Self::process_pair_chunk`], with a duplicate flag per pair.
+    ///
+    /// Per pair: the UMI is moved into both names (`--umi`), the insert size is
+    /// found from the R1/R2 overlap, mismatches inside the overlap are
+    /// corrected from the confident mate (`--correction`), then both mates are
+    /// trimmed and filtered. Raw statistics always describe the input reads.
+    pub fn process_pair_chunk_marked<'a, I>(&self, ctx: ChunkCtx, pairs: I) -> PairChunkResult
+    where
+        I: IntoIterator<Item = ((RecordRef<'a>, RecordRef<'a>), bool)>,
+    {
         let mut r1 = self.new_chunk(&ctx);
         let mut r2 = self.new_chunk(&ctx);
         let mut pair = PairAccum::default();
         let mut rc = Vec::new();
-        for (i, (a, b)) in pairs.into_iter().enumerate() {
+        let umi = self.umi();
+        let correction = self.processing && self.cfg.correction;
+        let (mut id1, mut id2) = (Vec::new(), Vec::new());
+        let (mut s1, mut q1, mut s2, mut q2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (i, ((a, b), dup)) in pairs.into_iter().enumerate() {
             let gidx = ctx.start_index + i as u64;
             pair.pairs += 1;
             if mate_base_name(a.id) != mate_base_name(b.id) {
                 pair.name_mismatches += 1;
             }
-            revcomp_into(b.seq, &mut rc);
-            let insert = detect_insert(a.seq, &rc, self.cfg.overlap_min_len, self.cfg.overlap_max_mismatch);
+
+            let (mut wa, mut wb) = (a, b);
+            let mut has_umi = false;
+            if let Some(u) = umi {
+                let (code, strip1, strip2) = match u.loc {
+                    UmiLoc::Read1 => (&a.seq[..u.len.min(a.seq.len())], u.len + u.skip, 0),
+                    UmiLoc::Read2 => (&b.seq[..u.len.min(b.seq.len())], 0, u.len + u.skip),
+                    UmiLoc::Index => (index_of(&a).unwrap_or_default(), 0, 0),
+                };
+                if !code.is_empty() {
+                    wa = with_umi(a, strip1, code, &u.prefix, &mut id1);
+                    wb = with_umi(b, strip2, code, &u.prefix, &mut id2);
+                    has_umi = true;
+                }
+            }
+
+            revcomp_into(wb.seq, &mut rc);
+            let insert = detect_insert(wa.seq, &rc, self.cfg.overlap_min_len, self.cfg.overlap_max_mismatch);
             if let Some(ins) = insert {
                 pair.overlapping += 1;
                 let bucket = ins.min(MAX_INSERT_SIZE);
@@ -178,14 +243,39 @@ impl Analyzer {
                 }
                 pair.insert_hist[bucket] += 1;
             }
+
+            let mut corrected = (0, 0);
+            if let (true, Some(ins), Some(qa), Some(qb)) = (correction, insert, wa.qual, wb.qual) {
+                for (dst, src) in [(&mut s1, wa.seq), (&mut q1, qa), (&mut s2, wb.seq), (&mut q2, qb)] {
+                    dst.clear();
+                    dst.extend_from_slice(src);
+                }
+                corrected = correct_overlap(ins, &mut s1, &mut q1, &mut s2, &mut q2);
+                if corrected.0 > 0 {
+                    wa = RecordRef { id: wa.id, seq: &s1, qual: Some(&q1) };
+                }
+                if corrected.1 > 0 {
+                    wb = RecordRef { id: wb.id, seq: &s2, qual: Some(&q2) };
+                }
+            }
+
             let cut = if self.processing && self.cfg.trim_adapters { insert } else { None };
-            let t1 = self.prepare(&a, cut, &mut r1);
-            let t2 = self.prepare(&b, cut, &mut r2);
+            let t1 = self.prepare(&a, &wa, cut, &mut r1);
+            let t2 = self.prepare(&b, &wb, cut, &mut r2);
             match (t1, t2) {
+                (TrimResult::Keep { .. }, TrimResult::Keep { .. }) if dup => {
+                    r1.filter.add(FilterReason::Duplicate);
+                    r2.filter.add(FilterReason::Duplicate);
+                }
                 (TrimResult::Keep { .. }, TrimResult::Keep { .. }) => {
                     pair.pairs_passed += 1;
-                    self.accept(&ctx, gidx, &a, t1, &mut r1);
-                    self.accept(&ctx, gidx, &b, t2, &mut r2);
+                    for (res, n) in [(&mut r1, corrected.0), (&mut r2, corrected.1)] {
+                        res.trim.umi_extracted += has_umi as u64;
+                        res.trim.bases_corrected += n as u64;
+                        res.trim.reads_corrected += (n > 0) as u64;
+                    }
+                    self.accept(&ctx, gidx, &wa, t1, &mut r1);
+                    self.accept(&ctx, gidx, &wb, t2, &mut r2);
                 }
                 _ => {
                     for (t, res) in [(t1, &mut r1), (t2, &mut r2)] {
@@ -200,16 +290,45 @@ impl Analyzer {
         PairChunkResult { r1, r2, pair }
     }
 
-    /// Record raw stats (when processing) and run the trimming pipeline.
+    /// UMI settings, when processing is active.
     #[inline]
-    fn prepare(&self, rec: &RecordRef, overlap_cut: Option<usize>, r: &mut ChunkResult) -> TrimResult {
+    fn umi(&self) -> Option<&UmiConfig> {
+        self.cfg.umi.as_ref().filter(|_| self.processing)
+    }
+
+    /// Seed for duplicate keys: the header index when it is the UMI (reads
+    /// with the same sequence but different UMIs are distinct molecules).
+    #[inline]
+    fn dedup_seed(&self, rec: &RecordRef) -> u64 {
+        match self.umi() {
+            Some(u) if u.loc == UmiLoc::Index => index_of(rec).map_or(0, xxh3_64),
+            _ => 0,
+        }
+    }
+
+    /// Duplicate fingerprint of a raw single-end record (`--dedup`).
+    #[inline]
+    pub fn dedup_key(&self, rec: &RecordRef) -> u64 {
+        dedup::read_key(rec.seq, self.dedup_seed(rec))
+    }
+
+    /// Duplicate fingerprint of a raw read pair (`--dedup`).
+    #[inline]
+    pub fn dedup_pair_key(&self, a: &RecordRef, b: &RecordRef) -> u64 {
+        dedup::pair_key(a.seq, b.seq, self.dedup_seed(a))
+    }
+
+    /// Record raw stats of the input read (when processing) and run the
+    /// trimming pipeline on the working copy (after UMI removal / correction).
+    #[inline]
+    fn prepare(&self, raw: &RecordRef, rec: &RecordRef, overlap_cut: Option<usize>, r: &mut ChunkResult) -> TrimResult {
         r.input_records += 1;
         if !self.processing {
             return TrimResult::Keep { start: 0, end: rec.seq.len(), adapter: None, steps: 0 };
         }
-        if let Some(raw) = r.raw.as_mut() {
-            let hit = if self.cfg.flags.adapter_detection { self.adapters.find(rec.seq) } else { None };
-            raw.add(rec.seq, rec.qual, hit.map(|(p, i)| (i, p)));
+        if let Some(st) = r.raw.as_mut() {
+            let hit = if self.cfg.flags.adapter_detection { self.adapters.find(raw.seq) } else { None };
+            st.add(raw.seq, raw.qual, hit.map(|(p, i)| (i, p)));
         }
         trim_record(rec.seq, rec.qual, &self.cfg, &self.adapters, overlap_cut)
     }
@@ -327,6 +446,20 @@ impl Analyzer {
             }
         }
     }
+}
+
+/// Index sequence from an Illumina header (`1:N:0:ACGTACGT`, `#ACGT/1`).
+#[inline]
+fn index_of<'a>(rec: &RecordRef<'a>) -> Option<&'a [u8]> {
+    read_index(rec.id)
+}
+
+/// The record with `umi` appended to its name and its first `strip` bases removed.
+#[inline]
+fn with_umi<'b>(rec: RecordRef<'b>, strip: usize, umi: &[u8], prefix: &str, id_buf: &'b mut Vec<u8>) -> RecordRef<'b> {
+    append_umi(rec.id, prefix, umi, id_buf);
+    let s = strip.min(rec.seq.len());
+    RecordRef { id: id_buf, seq: &rec.seq[s..], qual: rec.qual.map(|q| &q[s..]) }
 }
 
 // ---------------------------------------------------------------------------

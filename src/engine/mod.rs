@@ -25,6 +25,7 @@ use crossbeam_channel::bounded;
 use rayon::prelude::*;
 
 use crate::core::analyzer::{Analyzer, ChunkResult, FileAccumulator, PairAccum, PairChunkResult};
+use crate::core::dedup::Deduper;
 use crate::core::detect_long_read;
 use crate::core::fastq::{detect_phred_offset, RecordSpan};
 use crate::core::qc::{finish_file, finish_pair, snapshot, FinishInfo};
@@ -185,6 +186,7 @@ pub fn run_single(path: &str, cfg: &ProcessConfig, mon: &Monitor) -> io::Result<
     };
 
     let mut acc = FileAccumulator::new(&an);
+    let mut dedup = (an.processing && cfg.dedup).then(Deduper::new);
     let mut index = 0u64;
     let mut logged = 0usize;
     let mut last_snap = Instant::now() - SNAPSHOT_EVERY;
@@ -195,16 +197,26 @@ pub fn run_single(path: &str, cfg: &ProcessConfig, mon: &Monitor) -> io::Result<
         acc.malformed += batch.malformed;
         let data = batch.data.bytes();
         let size = chunk_plan(batch.spans.len());
+        // Duplicates are marked in input order (keys hashed in parallel), so the
+        // first copy is the one kept whatever the thread count.
+        let dups: Vec<bool> = match dedup.as_mut() {
+            Some(d) => {
+                let keys: Vec<u64> = batch.spans.par_iter().map(|s| an.dedup_key(&s.get(data))).collect();
+                d.mark(keys.into_iter().map(Some))
+            }
+            None => vec![false; batch.spans.len()],
+        };
         let jobs: Vec<_> = batch
             .spans
             .chunks(size)
+            .zip(dups.chunks(size))
             .enumerate()
-            .map(|(i, c)| (acc.ctx(index + (i * size) as u64, long_read, write), c))
+            .map(|(i, (c, d))| (acc.ctx(index + (i * size) as u64, long_read, write), c, d))
             .collect();
         let results: Vec<(ChunkResult, Vec<u8>)> = jobs
             .into_par_iter()
-            .map(|(ctx, spans)| {
-                let mut r = an.process_chunk(ctx, spans.iter().map(|s| s.get(data)));
+            .map(|(ctx, spans, dups)| {
+                let mut r = an.process_chunk_marked(ctx, spans.iter().map(|s| s.get(data)).zip(dups.iter().copied()));
                 let out = encode(std::mem::take(&mut r.out), gzip, level);
                 (r, out)
             })
@@ -341,6 +353,7 @@ pub fn run_pair(
     let mut acc1 = FileAccumulator::new(&an);
     let mut acc2 = FileAccumulator::new(&an);
     let mut pair = PairAccum::default();
+    let mut dedup = (an.processing && cfg.dedup).then(Deduper::new);
     let mut index = 0u64;
     let mut last_snap = Instant::now() - SNAPSHOT_EVERY;
     let mut leftover: (u64, u64) = (0, 0);
@@ -417,22 +430,39 @@ pub fn run_pair(
             let sa = &seg.a.spans[seg.ar.clone()];
             let sb = &seg.b.spans[seg.br.clone()];
             let size = chunk_plan(sa.len());
+            let dups: Vec<bool> = match dedup.as_mut() {
+                Some(d) => {
+                    let keys: Vec<Option<u64>> = sa
+                        .par_iter()
+                        .zip(sb)
+                        .map(|(x, y)| {
+                            (!x.is_malformed() && !y.is_malformed()).then(|| an.dedup_pair_key(&x.get(da), &y.get(db)))
+                        })
+                        .collect();
+                    d.mark(keys)
+                }
+                None => vec![false; sa.len()],
+            };
             let jobs: Vec<_> = sa
                 .chunks(size)
                 .zip(sb.chunks(size))
+                .zip(dups.chunks(size))
                 .enumerate()
-                .map(|(i, (ca, cb))| (acc1.ctx(index + (i * size) as u64, long_read, write), ca, cb))
+                .map(|(i, ((ca, cb), d))| (acc1.ctx(index + (i * size) as u64, long_read, write), ca, cb, d))
                 .collect();
             type Out = (PairChunkResult, Vec<u8>, Vec<u8>, u64, u64);
             let results: Vec<Out> = jobs
                 .into_par_iter()
-                .map(|(ctx, ca, cb)| {
-                    let valid = |x: &&(&RecordSpan, &RecordSpan)| !x.0.is_malformed() && !x.1.is_malformed();
-                    let pairs: Vec<(&RecordSpan, &RecordSpan)> = ca.iter().zip(cb).collect();
-                    let mut pr =
-                        an.process_pair_chunk(ctx, pairs.iter().filter(valid).map(|(x, y)| (x.get(da), y.get(db))));
+                .map(|(ctx, ca, cb, dups)| {
+                    let valid = |x: &(&RecordSpan, &RecordSpan, bool)| !x.0.is_malformed() && !x.1.is_malformed();
+                    let pairs: Vec<(&RecordSpan, &RecordSpan, bool)> =
+                        ca.iter().zip(cb).zip(dups).map(|((x, y), d)| (x, y, *d)).collect();
+                    let mut pr = an.process_pair_chunk_marked(
+                        ctx,
+                        pairs.iter().filter(|p| valid(p)).map(|(x, y, d)| ((x.get(da), y.get(db)), *d)),
+                    );
                     let (mut bad1, mut bad2) = (0, 0);
-                    for (x, y) in &pairs {
+                    for (x, y, _) in &pairs {
                         match (x.is_malformed(), y.is_malformed()) {
                             (true, false) => {
                                 bad1 += 1;
