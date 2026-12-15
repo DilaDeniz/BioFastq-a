@@ -20,7 +20,9 @@ use crate::core::header::{
 };
 use crate::core::hll::Hll;
 use crate::core::overlap::{correct_overlap, detect_insert, revcomp_into};
-use crate::core::trim::{trim_record, TrimResult, STEP_ADAPTER, STEP_OVERLAP, STEP_POLY_G, STEP_POLY_X, STEP_QUALITY};
+use crate::core::trim::{
+    trim_record_with_hit, TrimResult, STEP_ADAPTER, STEP_OVERLAP, STEP_POLY_G, STEP_POLY_X, STEP_QUALITY,
+};
 use crate::types::{
     FilterReason, FilterStats, ProcessConfig, TrimStats, UmiConfig, UmiLoc, EXACT_DUP_LIMIT, MAX_INSERT_SIZE,
     MAX_QUAL_VS_LEN_POINTS, OVERREP_SAMPLE,
@@ -326,11 +328,17 @@ impl Analyzer {
         if !self.processing {
             return TrimResult::Keep { start: 0, end: rec.seq.len(), adapter: None, steps: 0 };
         }
+        let mut known = None;
         if let Some(st) = r.raw.as_mut() {
             let hit = if self.cfg.flags.adapter_detection { self.adapters.find(raw.seq) } else { None };
             st.add(raw.seq, raw.qual, hit.map(|(p, i)| (i, p)));
+            // The trimmer searches the same bases unless UMI removal or
+            // correction produced a different working sequence.
+            if self.cfg.flags.adapter_detection && std::ptr::eq(raw.seq, rec.seq) {
+                known = Some(hit);
+            }
         }
-        trim_record(rec.seq, rec.qual, &self.cfg, &self.adapters, overlap_cut)
+        trim_record_with_hit(rec.seq, rec.qual, &self.cfg, &self.adapters, overlap_cut, known)
     }
 
     /// Account a passing read: main stats, trimming stats, header extras, output.
@@ -340,7 +348,10 @@ impl Analyzer {
         let flags = &self.cfg.flags;
         let seq = &rec.seq[start..end];
         let qual = rec.qual.map(|q| &q[start..end]);
-        let hit = if flags.adapter_detection { self.adapters.find(seq) } else { None };
+        // With adapter trimming the kept bases lie inside the region the trimmer
+        // searched and end before any seed it found, so they hold no seed.
+        let searched = self.processing && self.cfg.trim_adapters;
+        let hit = if flags.adapter_detection && !searched { self.adapters.find(seq) } else { None };
         let summary = r.main.add(seq, qual, hit.map(|(p, i)| (i, p)));
 
         if self.processing {

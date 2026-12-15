@@ -131,12 +131,53 @@ impl AdapterSet {
         Some((pos, idx))
     }
 
+    /// `find(&seq[s..e])`, with the position relative to `s`. `known` is
+    /// `find(seq)` when the caller already has it, which usually answers
+    /// without a search: a seed inside `seq[s..e]` is also a seed of `seq`, and
+    /// the leftmost seed of `seq` is the leftmost of `seq[s..e]` when it lies
+    /// entirely inside it (adapters sharing a seed are re-searched, since their
+    /// disambiguation looks past `e`).
+    #[inline]
+    pub fn find_in(
+        &self,
+        seq: &[u8],
+        s: usize,
+        e: usize,
+        known: Option<Option<(usize, usize)>>,
+    ) -> Option<(usize, usize)> {
+        match known {
+            Some(None) => None,
+            Some(Some((p, i)))
+                if p >= s
+                    && self.seed_groups[i].len() == 1
+                    && p + self.adapters[i].seq.len().min(ADAPTER_MATCH_LEN) <= e =>
+            {
+                Some((p - s, i))
+            }
+            _ => self.find(&seq[s..e]),
+        }
+    }
+
     /// Hit used for trimming: a full-seed hit anywhere, otherwise a partial
     /// adapter prefix occupying the read's 3′ end (≥ `min_overlap` bases).
     pub fn find_for_trim(&self, seq: &[u8], min_overlap: usize) -> Option<(usize, usize)> {
-        if let Some(hit) = self.find(seq) {
+        self.find_for_trim_in(seq, 0, seq.len(), min_overlap, None)
+    }
+
+    /// [`Self::find_for_trim`] on `seq[s..e]` (position relative to `s`);
+    /// `known` as in [`Self::find_in`].
+    pub fn find_for_trim_in(
+        &self,
+        seq: &[u8],
+        s: usize,
+        e: usize,
+        min_overlap: usize,
+        known: Option<Option<(usize, usize)>>,
+    ) -> Option<(usize, usize)> {
+        if let Some(hit) = self.find_in(seq, s, e, known) {
             return Some(hit);
         }
+        let seq = &seq[s..e];
         if min_overlap == 0 {
             return None;
         }

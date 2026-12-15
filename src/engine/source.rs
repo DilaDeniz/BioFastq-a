@@ -104,6 +104,84 @@ impl<R: Read> Read for CountingReader<R> {
     }
 }
 
+/// Runs a decoder on its own thread, so decompression overlaps record
+/// parsing. Blocks travel through a small bounded queue and their buffers are
+/// recycled. The thread ends at end of input, on an error, or when the
+/// reader is dropped.
+struct ThreadedReader {
+    rx: crossbeam_channel::Receiver<io::Result<Vec<u8>>>,
+    free: crossbeam_channel::Sender<Vec<u8>>,
+    cur: Vec<u8>,
+    pos: usize,
+    done: bool,
+}
+
+const DECODE_BLOCK: usize = 4 << 20;
+
+impl ThreadedReader {
+    fn spawn(mut inner: Box<dyn Read + Send>) -> io::Result<Self> {
+        let (tx, rx) = crossbeam_channel::bounded::<io::Result<Vec<u8>>>(4);
+        let (free, free_rx) = crossbeam_channel::bounded::<Vec<u8>>(6);
+        std::thread::Builder::new().name("decompress".into()).spawn(move || loop {
+            // Recycled blocks keep their (initialised) length, so this zeroes at most once.
+            let mut block = free_rx.try_recv().unwrap_or_default();
+            block.resize(DECODE_BLOCK, 0);
+            let mut n = 0;
+            let result = loop {
+                match inner.read(&mut block[n..]) {
+                    Ok(0) => break Ok(()),
+                    Ok(k) => {
+                        n += k;
+                        if n == block.len() {
+                            break Ok(());
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => break Err(e),
+                }
+            };
+            block.truncate(n);
+            let last = n == 0 || result.is_err();
+            if n > 0 && tx.send(Ok(block)).is_err() {
+                return;
+            }
+            if let Err(e) = result {
+                let _ = tx.send(Err(e));
+            }
+            if last {
+                return;
+            }
+        })?;
+        Ok(Self { rx, free, cur: Vec::new(), pos: 0, done: false })
+    }
+}
+
+impl Read for ThreadedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.pos == self.cur.len() {
+            if self.done {
+                return Ok(0);
+            }
+            match self.rx.recv() {
+                Ok(Ok(block)) => {
+                    let old = std::mem::replace(&mut self.cur, block);
+                    let _ = self.free.try_send(old);
+                    self.pos = 0;
+                }
+                Ok(Err(e)) => {
+                    self.done = true;
+                    return Err(e);
+                }
+                Err(_) => self.done = true,
+            }
+        }
+        let n = buf.len().min(self.cur.len() - self.pos);
+        buf[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
 enum Kind {
     Mapped { mmap: Arc<Mmap>, parser: FastqParser },
     Stream { reader: Box<dyn Read + Send>, counter: Arc<AtomicU64>, pending: Vec<u8>, eof: bool },
@@ -189,13 +267,15 @@ impl Source {
 
         let counted = CountingReader { inner: Cursor::new(magic).chain(raw), count: counter.clone() };
         let buffered = BufReader::with_capacity(1 << 20, counted);
-        let reader: Box<dyn Read + Send> = match compression {
+        let decoder: Box<dyn Read + Send> = match compression {
             Compression::None => Box::new(buffered),
             Compression::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(buffered)),
             Compression::Bzip2 => Box::new(bzip2::bufread::MultiBzDecoder::new(buffered)),
             Compression::Xz => Box::new(liblzma::bufread::XzDecoder::new_multi_decoder(buffered)),
             Compression::Zstd => Box::new(zstd::stream::read::Decoder::with_buffer(buffered)?),
         };
+        // Decompress (or read stdin) on a separate thread while this one parses.
+        let reader: Box<dyn Read + Send> = Box::new(ThreadedReader::spawn(decoder)?);
         let mut src = Self {
             path: path.to_string(),
             file_size,
@@ -394,25 +474,26 @@ fn fill(reader: &mut (dyn Read + Send), buf: &mut Vec<u8>, target: usize, eof: &
     if buf.capacity() < target {
         buf.reserve(target - buf.len());
     }
-    while buf.len() < target {
-        let len = buf.len();
-        let cap = buf.capacity().max(len + (64 << 10));
-        buf.resize(cap, 0);
-        let n = match reader.read(&mut buf[len..]) {
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
-            Err(e) => {
-                buf.truncate(len);
-                return Err(e);
-            }
-        };
-        buf.truncate(len + n);
-        if n == 0 {
-            *eof = true;
-            break;
+    // Zero the spare capacity once, read into it, then cut to what was read.
+    let mut len = buf.len();
+    let cap = buf.capacity().max(len + (64 << 10));
+    buf.resize(cap, 0);
+    let result = loop {
+        if len >= target || len == cap {
+            break Ok(());
         }
-    }
-    Ok(())
+        match reader.read(&mut buf[len..]) {
+            Ok(0) => {
+                *eof = true;
+                break Ok(());
+            }
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    buf.truncate(len);
+    result
 }
 
 /// True if four complete lines (after blank lines) follow `pos`.

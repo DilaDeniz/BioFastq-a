@@ -9,11 +9,32 @@
 
 use std::collections::HashMap;
 
-use crate::core::trim::ERR_PROB;
+use crate::core::trim::expected_errors;
 use crate::types::{EE_BIN_EDGES, EE_BIN_LABELS, KMER_K, MAX_QUAL_POSITION, PHRED_BUCKETS};
 
 /// Exact length histogram size; longer reads go to an overflow map.
 pub const LEN_HIST_CAP: usize = 10_000;
+
+/// Base → one in the 12-bit field of its index (see [`BASE_LUT`]), so a
+/// read's base counts accumulate in a register: five fields of a `u64`.
+static BASE_PACK: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = 1 << (12 * BASE_LUT[i] as u32);
+        i += 1;
+    }
+    t
+};
+/// Bases per packed accumulation (keeps every 12-bit field from overflowing).
+const PACK_SPAN: usize = 4095;
+
+#[inline(always)]
+fn unpack_into(packed: u64, counts: &mut [u64; 5]) {
+    for (k, c) in counts.iter_mut().enumerate() {
+        *c += (packed >> (12 * k)) & 0xFFF;
+    }
+}
 
 /// Base → index: A=0 C=1 G=2 T=3 other=4.
 pub static BASE_LUT: [u8; 256] = {
@@ -142,15 +163,17 @@ impl ReadStats {
         self.ensure_base_pos(cap);
         let mut counts = [0u64; 5];
         {
+            const _: () = assert!(MAX_QUAL_POSITION <= PACK_SPAN);
+            let mut packed = 0u64;
             let pb = &mut self.pos_base[..cap];
             for (slot, &b) in pb.iter_mut().zip(&seq[..cap]) {
-                let i = BASE_LUT[b as usize] as usize;
-                slot[i] += 1;
-                counts[i] += 1;
+                slot[BASE_LUT[b as usize] as usize] += 1;
+                packed += BASE_PACK[b as usize];
             }
+            unpack_into(packed, &mut counts);
         }
-        for &b in &seq[cap..] {
-            counts[BASE_LUT[b as usize] as usize] += 1;
+        for part in seq[cap..].chunks(PACK_SPAN) {
+            unpack_into(part.iter().map(|&b| BASE_PACK[b as usize]).sum(), &mut counts);
         }
         for (d, s) in self.base_counts.iter_mut().zip(counts) {
             *d += s;
@@ -160,39 +183,38 @@ impl ReadStats {
             self.gc_hist[pct as usize] += 1;
         }
 
-        // --- Quality ---
+        // --- Quality: per-position sums and histograms in one pass ---
         let mut summary = ReadSummary::default();
         if let Some(q) = qual {
             let n = q.len();
-            let sum: u64 = q.iter().map(|&b| b.saturating_sub(33) as u64).sum();
-            summary = ReadSummary { qual_sum: sum, qual_len: n };
-            self.qual_sum += sum;
-            self.qual_bases += n as u64;
             let qcap = n.min(MAX_QUAL_POSITION);
             self.ensure_qual_pos(qcap);
+            let mut sum = 0u64;
             {
                 let qs = &mut self.pos_qual_sum[..qcap];
-                for (d, &b) in qs.iter_mut().zip(&q[..qcap]) {
-                    *d += b.saturating_sub(33) as u64;
-                }
-            }
-            {
                 let qh = &mut self.pos_qual_hist[..qcap];
-                for (h, &b) in qh.iter_mut().zip(&q[..qcap]) {
-                    h[(b.saturating_sub(33) as usize).min(PHRED_BUCKETS - 1)] += 1;
+                for ((d, h), &b) in qs.iter_mut().zip(qh.iter_mut()).zip(&q[..qcap]) {
+                    let v = b.saturating_sub(33);
+                    *d += v as u64;
+                    sum += v as u64;
+                    h[(v as usize).min(PHRED_BUCKETS - 1)] += 1;
                 }
             }
             for &b in &q[qcap..] {
-                self.tail_qual_hist[(b.saturating_sub(33) as usize).min(PHRED_BUCKETS - 1)] += 1;
+                let v = b.saturating_sub(33);
+                sum += v as u64;
+                self.tail_qual_hist[(v as usize).min(PHRED_BUCKETS - 1)] += 1;
             }
+            summary = ReadSummary { qual_sum: sum, qual_len: n };
+            self.qual_sum += sum;
+            self.qual_bases += n as u64;
             if n > 0 {
                 self.read_mean_q_hist[((sum / n as u64) as usize).min(PHRED_BUCKETS - 1)] += 1;
                 let bin = (n / 100).min(20);
                 self.qual_by_len_bin[bin].0 += sum;
                 self.qual_by_len_bin[bin].1 += n as u64;
             }
-            let ee: f32 = q.iter().map(|&b| ERR_PROB[b as usize]).sum();
-            let ee = ee as f64;
+            let ee = expected_errors(q);
             let bin = EE_BIN_EDGES.iter().position(|&edge| ee < edge).unwrap_or(EE_BIN_EDGES.len());
             self.ee_hist[bin] += 1;
         }

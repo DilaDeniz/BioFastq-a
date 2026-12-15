@@ -56,7 +56,16 @@ pub static ERR_PROB: [f32; 256] = {
 /// Expected number of errors in a read: Σ 10^(-Q/10).
 #[inline]
 pub fn expected_errors(qual: &[u8]) -> f64 {
-    qual.iter().map(|&b| ERR_PROB[b as usize]).sum::<f32>() as f64
+    // Four independent sums, so the additions do not wait on each other.
+    let mut acc = [0f32; 4];
+    let mut chunks = qual.chunks_exact(4);
+    for c in &mut chunks {
+        for k in 0..4 {
+            acc[k] += ERR_PROB[c[k] as usize];
+        }
+    }
+    let rest: f32 = chunks.remainder().iter().map(|&b| ERR_PROB[b as usize]).sum();
+    (((acc[0] + acc[1]) + (acc[2] + acc[3])) + rest) as f64
 }
 
 /// Trim trailing 3′ bases whose Phred score is below `threshold`. Returns the cut index.
@@ -209,6 +218,19 @@ pub fn trim_record(
     adapters: &AdapterSet,
     overlap_cut: Option<usize>,
 ) -> TrimResult {
+    trim_record_with_hit(seq, qual, cfg, adapters, overlap_cut, None)
+}
+
+/// [`trim_record`], reusing `adapters.find(seq)` when the caller already
+/// computed it (`known_hit`), so the adapter search usually runs once per read.
+pub fn trim_record_with_hit(
+    seq: &[u8],
+    qual: Option<&[u8]>,
+    cfg: &ProcessConfig,
+    adapters: &AdapterSet,
+    overlap_cut: Option<usize>,
+    known_hit: Option<Option<(usize, usize)>>,
+) -> TrimResult {
     let mut s = 0usize;
     let mut e = seq.len();
     let mut steps = 0u8;
@@ -296,7 +318,7 @@ pub fn trim_record(
 
     // 6. Adapter clipping
     if cfg.trim_adapters && cfg.flags.adapter_detection {
-        if let Some((pos, idx)) = adapters.find_for_trim(&seq[s..e], cfg.adapter_min_overlap) {
+        if let Some((pos, idx)) = adapters.find_for_trim_in(seq, s, e, cfg.adapter_min_overlap, known_hit) {
             adapter = Some((idx, s + pos));
             e = s + pos;
             steps |= STEP_ADAPTER;

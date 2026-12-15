@@ -22,18 +22,42 @@ pub fn revcomp_into(seq: &[u8], out: &mut Vec<u8>) {
     }));
 }
 
+/// Bits that differ between upper and lower case ASCII letters are ignored.
+const CASE_MASK: u64 = 0xDFDF_DFDF_DFDF_DFDF;
+const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+const HIGH: u64 = 0x8080_8080_8080_8080;
+
+/// Number of non-zero bytes in `x`.
+#[inline(always)]
+fn nonzero_bytes(x: u64) -> u32 {
+    // One flag bit per non-zero byte, moved to bit 0 of its byte and summed
+    // by a multiply (cheaper than `count_ones` without a POPCNT instruction).
+    let flags = (((x & LOW7).wrapping_add(LOW7) | x) & HIGH) >> 7;
+    (flags.wrapping_mul(0x0101_0101_0101_0101) >> 56) as u32
+}
+
+/// True if `a` and `b` (same length) differ, ignoring letter case, in at most
+/// `limit` positions. Compares 8 bases per step and stops as soon as the
+/// limit is exceeded, which for unrelated sequences is usually the first word.
 #[inline]
 fn mismatches_within(a: &[u8], b: &[u8], limit: usize) -> bool {
-    let mut mm = 0;
-    for (x, y) in a.iter().zip(b) {
-        if !x.eq_ignore_ascii_case(y) {
-            mm += 1;
-            if mm > limit {
-                return false;
-            }
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let limit = limit as u32;
+    let mut mm = 0u32;
+    let (mut ca, mut cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    for (x, y) in (&mut ca).zip(&mut cb) {
+        let x = u64::from_ne_bytes(x.try_into().unwrap());
+        let y = u64::from_ne_bytes(y.try_into().unwrap());
+        mm += nonzero_bytes((x ^ y) & CASE_MASK);
+        if mm > limit {
+            return false;
         }
     }
-    true
+    for (x, y) in ca.remainder().iter().zip(cb.remainder()) {
+        mm += ((x ^ y) & 0xDF != 0) as u32;
+    }
+    mm <= limit
 }
 
 /// Insert size implied by the best R1/R2 overlap, if any.
@@ -154,6 +178,29 @@ mod tests {
         let r1 = &FRAG[..60];
         let r2 = b"TTTTGGGGCCCCAAAATTTTGGGGCCCCAAAATTTTGGGGCCCCAAAATTTTGGGGCCCC";
         assert_eq!(detect_insert(r1, &rc(r2), 30, 5), None);
+    }
+
+    #[test]
+    fn word_mismatch_count_matches_bytewise() {
+        let slow = |a: &[u8], b: &[u8], limit: usize| {
+            a.iter().zip(b).filter(|(x, y)| !x.eq_ignore_ascii_case(y)).count() <= limit
+        };
+        let a = b"ACGTACGTNNacgtTTGCAGTCAGGATCCATGACGATGCAgatcGATCC";
+        let mut b = a.to_vec();
+        for (i, c) in [(0, b'T'), (9, b'A'), (17, b'c'), (31, b'N'), (40, b'G'), (48, b'A')] {
+            b[i] = c;
+        }
+        b[12] = b'G'; // case-only difference (g -> G): not a mismatch
+        for len in [0, 3, 8, 15, 16, 33, a.len()] {
+            for limit in 0..8 {
+                assert_eq!(
+                    mismatches_within(&a[..len], &b[..len], limit),
+                    slow(&a[..len], &b[..len], limit),
+                    "len {len} limit {limit}"
+                );
+            }
+        }
+        assert!(mismatches_within(b"acgtACGTacgt", b"ACGTacgtACGT", 0), "case is ignored");
     }
 
     #[test]

@@ -33,35 +33,39 @@ BioFastq-A reads FASTQ or FASTA (plain, gzip/BGZF, bzip2, xz, zstd or stdin) and
 
 ## Benchmarks
 
-Synthetic gzipped FASTQ, 1,000,000 reads × 150 bp, 4 vCPU (Linux x86-64), best of 3 runs, warm cache. Produced with [`benchmark.sh`](benchmark.sh).
+Synthetic gzipped FASTQ, 1,000,000 reads × 150 bp, 4 vCPU (Linux x86-64), best of several runs, warm cache.
+Produced with [`benchmark.sh`](benchmark.sh).
 
 | Command | Wall time | Peak memory |
 |---|---:|---:|
-| **biofastq-a** (QC) | **1.26 s** | **124 MB** |
-| fastp 0.23.4 `-A -G -Q -L` (QC; also rewrites the reads) | 4.53 s | 1,322 MB |
-| **biofastq-a `--trim`** (adapters, length filter, gzip output) | **2.63 s** | **209 MB** |
-| **biofastq-a `--trim --cut-right --poly-g`** | **2.74 s** | **211 MB** |
-| fastp 0.23.4 (default trimming, gzip output) | 6.63 s | 1,771 MB |
+| **biofastq-a** (QC) | **0.96 s** | **156 MB** |
+| fastp 0.23.4 `-A -G -Q -L` (QC; also rewrites the reads) | 4.48 s | 1,346 MB |
+| **biofastq-a `--trim`** (adapters, length filter, gzip output) | **1.98 s** | **228 MB** |
+| **biofastq-a `--trim --cut-right --poly-g`** | **2.13 s** | **234 MB** |
+| fastp 0.23.4 (default trimming, gzip output) | 6.68 s | 1,829 MB |
 
 Real paired-end data: the first 2,000,000 read pairs of NA12878 (ERR194147, HiSeq 2000, 2 × 101 bp, 293 MB gzipped),
 same machine (`./benchmark.sh` with `READS=2000000`):
 
 | Command | Wall time | Peak memory |
 |---|---:|---:|
-| **biofastq-a `--in2`** (QC, insert sizes) | **4.28 s** | **394 MB** |
-| fastp 0.23.4 `-A -G -Q -L` | 7.62 s | 2,152 MB |
-| **biofastq-a `--in2 --trim`** (adapters + overlap trimming) | **8.04 s** | **468 MB** |
-| fastp 0.23.4 (default trimming, `--detect_adapter_for_pe`) | 12.02 s | 2,077 MB |
+| **biofastq-a `--in2`** (QC, insert sizes) | **2.27 s** | **461 MB** |
+| fastp 0.23.4 `-A -G -Q -L` | 7.00 s | 1,985 MB |
+| **biofastq-a `--in2 --trim`** (adapters + overlap trimming) | **5.25 s** | **557 MB** |
+| fastp 0.23.4 (default trimming, `--detect_adapter_for_pe`) | 11.20 s | 2,065 MB |
+| **biofastq-a `--in2 --trim --correction --dedup`** | **5.20 s** | **542 MB** |
+| fastp 0.23.4 `--correction --dedup` | 9.74 s | 5,081 MB |
 
+Both tools write gzip level 4 with libdeflate, so the trimmed outputs are the same size (within 0.5 %).
 
-Version 2.4.0 against 2.3.1 on the same machine and data:
+Version 2.4.0 against 2.3.1 on the same machine and data (runs interleaved):
 
 | Mode | v2.3.1 | v2.4.0 | Speed-up |
 |---|---:|---:|---:|
-| Plain FASTQ, QC | 1.17 s | 0.51 s | 2.3× |
-| gzip FASTQ, QC | 2.49 s | 1.37 s | 1.8× |
-| `--trim --poly-g --cut-right` | 10.51 s | 2.80 s | 3.8× |
-| `--fast` | 1.06 s | 0.28 s | 3.8× |
+| Plain FASTQ, QC | 1.29 s | 0.48 s | 2.7× |
+| gzip FASTQ, QC | 2.67 s | 0.99 s | 2.7× |
+| `--trim` | 11.96 s | 2.36 s | 5.1× |
+| `--fast` (plain) | 1.12 s | 0.24 s | 4.7× |
 
 Reproduce with `./benchmark.sh your.fastq.gz` (single-end), `./benchmark.sh R1.fq.gz R2.fq.gz` (paired-end), or
 `./benchmark.sh` with no arguments to stream a subsample of NA12878 (ERR194147) from ENA. fastp and FastQC are
@@ -433,16 +437,17 @@ Exit status: 0 success · 1 error (unreadable file, invalid option, …) · 2 a 
   native engine runs it in parallel; the WebAssembly build runs the same code sequentially. Tests check that both
   produce identical statistics and output.
 - **Parallel without reordering.** A reader thread produces batches of records; each batch is split into chunks
-  processed on all cores (rayon). Results, including the gzip-compressed output (written as independent gzip
-  members), are merged in order, so output order and statistics do not depend on the thread count.
+  processed on all cores (rayon). Results, including the gzip-compressed output (libdeflate, written as independent
+  gzip members), are merged in order, so output order and statistics do not depend on the thread count.
 - **Zero-copy input.** Plain FASTQ is memory-mapped and records are byte ranges into the map. Compressed input is
-  streamed through multi-member gzip (zlib-rs), bzip2, xz or zstd decoders, so memory stays bounded for any file
-  size.
+  streamed through multi-member gzip (zlib-rs), bzip2, xz or zstd decoders on a dedicated decompression thread,
+  so parsing never waits on inflate and memory stays bounded for any file size.
 - **Single pass, constant memory.** Duplication uses an exact fingerprint set up to 2 M distinct sequences and then
   switches to a mergeable HyperLogLog sketch; overrepresented sequences, the duplication-level histogram and the
   quality-versus-length scatter use bounded samples.
-- **Fast inner loops.** Adapters are matched with one Aho-Corasick automaton for all sequences, line scanning uses
-  SIMD `memchr`, and per-position statistics are flat arrays.
+- **Fast inner loops.** Adapters are matched with one Aho-Corasick automaton for all sequences (and the raw-read hit
+  is reused when trimming), line scanning uses SIMD `memchr`, paired-end overlap detection compares 8 bases per
+  word, and per-position statistics are flat arrays with packed base counters.
 
 ---
 

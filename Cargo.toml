@@ -38,6 +38,7 @@ native = [
     "dep:clap",
     "dep:clap_complete",
     "dep:chrono",
+    "dep:libdeflater",
 ]
 
 [dependencies]
@@ -54,6 +55,7 @@ rayon = { version = "1.10", optional = true }
 bzip2 = { version = "0.4", optional = true }           # .bz2 input
 liblzma = { version = "0.3", optional = true }         # .xz input
 zstd = { version = "0.13", optional = true }           # .zst input
+libdeflater = { version = "1", optional = true }       # fast whole-buffer gzip for processed reads
 memmap2 = { version = "0.9", optional = true }         # zero-copy plain FASTQ
 crossbeam-channel = { version = "0.5", optional = true }
 ratatui = { version = "0.30", optional = true }

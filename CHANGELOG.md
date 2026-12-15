@@ -9,7 +9,7 @@ All notable changes to BioFastq-A are documented here.
 ### Summary
 
 v2.4.0 rebuilds the analysis on one shared core used by both the command-line tool and the browser build, so both
-produce identical results. QC is 1.8–2.3× faster and trimming 3.8× faster than v2.3.1. Reports are correct in QC-only
+produce identical results. QC is 2.7× faster and trimming 5.1× faster than v2.3.1, and paired-end trimming is about twice as fast as fastp. Reports are correct in QC-only
 mode. The release adds paired-end insert-size analysis, broader input support (bzip2, xz, zstd, stdin, Phred+64),
 new QC modules and filters, overlap base correction, duplicate removal and UMI extraction, TSV output, a CI quality
 gate, browser-side trimming, and CI/release automation.
@@ -66,16 +66,25 @@ gate, browser-side trimming, and CI/release automation.
 
 ### Performance
 
-| Mode (1M × 150 bp, 4 cores) | v2.3.1 | v2.4.0 |
-|---|---:|---:|
-| plain FASTQ, QC | 1.17 s | 0.51 s |
-| gzip FASTQ, QC | 2.49 s | 1.37 s |
-| `--trim --poly-g --cut-right` | 10.51 s | 2.80 s |
-| `--fast` | 1.06 s | 0.28 s |
+| Mode (1M × 150 bp, 4 cores, interleaved runs) | v2.3.1 | v2.4.0 | Speed-up |
+|---|---:|---:|---:|
+| plain FASTQ, QC | 1.29 s | 0.48 s | 2.7× |
+| gzip FASTQ, QC | 2.67 s | 0.99 s | 2.7× |
+| `--trim` (gzip in and out) | 11.96 s | 2.36 s | 5.1× |
+| `--fast` | 1.12 s | 0.24 s | 4.7× |
+
+Against fastp 0.23.4 on the same machine, 2 M NA12878 read pairs (2 × 101 bp): QC 2.3 s vs 7.0 s, paired `--trim`
+5.3 s vs 11.2 s, `--trim --correction --dedup` 5.2 s vs 9.7 s, using 3.7–9× less memory.
 
 - A reader thread feeds ordered parallel chunk processing over a bounded channel. Plain FASTQ is read zero-copy
   from a memory map; compressed input is streamed, so memory is bounded for any file size.
-- Processed reads are gzip-compressed in parallel as independent gzip members (valid multi-member gzip).
+- Decompression runs on its own thread, ahead of parsing, in 4 MiB blocks.
+- Processed reads are gzip-compressed in parallel with libdeflate, as independent gzip members (valid multi-member
+  gzip).
+- Paired-end overlap detection compares 8 bases per instruction, and stops as soon as a candidate exceeds its
+  mismatch limit.
+- The adapter hit found for the raw read is reused when trimming, instead of searching the read twice.
+- Per-position base counts are packed into one word per position update, and the quality loop is fused.
 - One chunk analysis replaces five duplicated loops. Modules disabled with `--no-*` cost nothing.
 
 ### Bug fixes
@@ -98,7 +107,7 @@ gate, browser-side trimming, and CI/release automation.
     CLI/browser parity check, and the Docker image.
   - Release workflow: binaries for 6 targets with checksums, a GitHub release from the changelog, and a GHCR image.
   - Dependabot.
-- Tests: 88 Rust tests (unit, engine and CLI end-to-end, all checked against independently computed reference
+- Tests: 90 Rust tests (unit, engine and CLI end-to-end, all checked against independently computed reference
   values), plus the JavaScript parity check, which runs the CLI with the command line the browser generates.
 - `benchmark.sh` is reproducible and opt-in: it no longer runs `git pull` or installs software.
 - Dockerfile: the dependency-caching stub no longer matched the library + binary layout. It now uses BuildKit
