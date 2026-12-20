@@ -4,7 +4,6 @@
 
 ## Checklist
 
-- [ ] `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` are clean
-- [ ] `cargo test` passes
-- [ ] Changes to analysis or reports: the WebAssembly build was rebuilt (`wasm/build.sh`) and the parity check passes (`node wasm/tests/parity.mjs docs/pkg target/release/biofastq-a test_data/sample.fastq`)
+- [ ] `./test/run.sh` passes (there is no CI; list any step reported as SKIP)
+- [ ] Changes to analysis or reports: the WebAssembly build was rebuilt (`wasm/build.sh`) and `docs/pkg/` is committed
 - [ ] User-visible changes are listed in `CHANGELOG.md` (and `README.md` if flags changed)

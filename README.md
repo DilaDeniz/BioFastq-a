@@ -6,7 +6,6 @@
 
 **Fast FASTQ/FASTA quality control, trimming and reporting, written in Rust**
 
-[![CI](https://github.com/DilaDeniz/BioFastq-a/actions/workflows/ci.yml/badge.svg)](https://github.com/DilaDeniz/BioFastq-a/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![Version](https://img.shields.io/badge/version-2.5.0-blue.svg)](CHANGELOG.md)
@@ -389,8 +388,8 @@ the same single pass:
 **<https://diladeniz.github.io/BioFastq-a/>**: drop one or more FASTQ/FASTA files (plain or `.gz`) and get the same
 report as the CLI. Nothing is uploaded; the analysis runs in a Web Worker on your machine.
 
-The browser build compiles the same analysis core as the CLI. A [parity test](wasm/tests/parity.mjs) run in CI
-runs the CLI with the command line the page generates and checks that both produce identical JSON reports and
+The browser build compiles the same analysis core as the CLI. A [parity test](wasm/tests/parity.mjs), part of
+[`test/run.sh`](test/README.md), runs the CLI with the command line the page generates and checks that both produce identical JSON reports and
 byte-identical processed reads. The page also offers:
 
 - presets and processing options (adapter, poly-G and quality trimming, length / expected-error filters,
@@ -503,11 +502,11 @@ Exit status: 0 success · 1 error (unreadable file, invalid option, …) · 2 a 
 ## Development
 
 ```bash
-cargo test                                  # unit, engine and CLI tests
-cargo clippy --all-targets -- -D warnings
-cargo fmt --all
-./wasm/build.sh && node wasm/tests/parity.mjs docs/pkg target/release/biofastq-a test_data/sample.fastq
+./test/run.sh          # every check: format, clippy, tests, MSRV, WebAssembly parity, Windows, Docker
+./test/run.sh --quick  # format, clippy and tests only
 ```
+
+There is no CI: these checks are run locally before merging (see [test/README.md](test/README.md)).
 
 The library (`biofastq_a`) can be used from other Rust code:
 

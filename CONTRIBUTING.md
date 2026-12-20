@@ -14,27 +14,27 @@ Bug reports, feature requests and pull requests are welcome. For a bug, please i
 | `wasm/` | WebAssembly wrapper (`wasm-bindgen`) around the same core; `wasm/tests/parity.mjs` checks it against the CLI. |
 | `docs/` | The browser version (GitHub Pages): `index.html`, `worker.js`, and the built module in `docs/pkg/`. |
 | `tests/` | Integration tests: `engine.rs` (library) and `cli.rs` (binary). |
+| `test/` | `run.sh`: every check to run before merging (the project has no CI). |
 
 The rule that keeps the CLI and the browser identical: **all analysis happens in `src/core`**. The engine and the
 WebAssembly wrapper only feed records in and collect results.
 
 ## Before opening a pull request
 
+There is no CI, so run the checks yourself and say in the pull request that they pass:
+
 ```bash
 cargo fmt --all
-cargo clippy --all-targets -- -D warnings
-cargo clippy --lib --no-default-features -- -D warnings   # the core must build without native deps
-cargo test
+./test/run.sh          # or ./test/run.sh --quick for format, clippy and tests only
 ```
 
-If you changed anything in `src/core` or `src/report`, rebuild the browser module and run the parity check:
+If you changed anything in `src/core` or `src/report`, rebuild the browser module (`test/run.sh` fails while
+`docs/pkg/` is out of date). The tools it needs:
 
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version "$(sed -n 's/^wasm-bindgen = "=\(.*\)".*/\1/p' wasm/Cargo.toml)"
 ./wasm/build.sh
-cargo build --release
-node wasm/tests/parity.mjs docs/pkg target/release/biofastq-a test_data/sample.fastq test_data/tiny.fastq
 ```
 
 Commit the rebuilt `docs/pkg/` together with the change.

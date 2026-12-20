@@ -75,6 +75,10 @@ pairs (22.9 s against 22.4 s for v2.4.0; fastp takes 66 s for QC alone).
 
 ### Internal
 
+- The CI workflow is removed. `test/run.sh` runs the same checks locally: format, clippy (native, core without
+  native dependencies, wasm32), tests, a release-binary smoke test, tests on Rust 1.88, the WebAssembly build with
+  the CLI parity check, a check that `docs/pkg/` matches the source, the Windows cross-build and the Docker image.
+  The tag-triggered release workflow is unchanged.
 - New modules `core::complexity`, `core::errprof` and `core::phix`.
 - 102 Rust tests. New ones cover:
   - the continued-fraction fit (exact on rational series);
