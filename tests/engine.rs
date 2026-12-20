@@ -127,6 +127,39 @@ fn compression_detected_by_content_not_extension() {
 }
 
 #[test]
+fn bzip2_xz_and_zstd_inputs_match_plain() {
+    let data = std::fs::read(SAMPLE).unwrap();
+    let plain = analyze_file(SAMPLE, &ProcessConfig::default()).unwrap();
+    // Two concatenated streams split at a record boundary, as parallel compressors write them.
+    let half = data.len() / 2;
+    let cut = half + data[half..].windows(2).position(|w| w == b"\n@").unwrap() + 1;
+    let parts = [&data[..cut], &data[cut..]];
+    let bz2 = |part: &[u8]| {
+        let mut e = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        e.write_all(part).unwrap();
+        e.finish().unwrap()
+    };
+    let xz = |part: &[u8]| {
+        let mut e = liblzma::write::XzEncoder::new(Vec::new(), 6);
+        e.write_all(part).unwrap();
+        e.finish().unwrap()
+    };
+    let zst = |part: &[u8]| zstd::encode_all(part, 3).unwrap();
+    type Encoder<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
+    let encoders: [(&str, &str, Encoder); 3] =
+        [("x.fq.bz2", "FASTQ (bzip2)", &bz2), ("x.fq.xz", "FASTQ (xz)", &xz), ("x.fq.zst", "FASTQ (zstd)", &zst)];
+    let d = tmp();
+    for (name, format, encode) in encoders {
+        let p = d.path().join(name);
+        std::fs::write(&p, parts.iter().flat_map(|part| encode(part)).collect::<Vec<u8>>()).unwrap();
+        let s = analyze_file(p.to_str().unwrap(), &ProcessConfig::default()).unwrap();
+        assert_eq!(s.input_format, format, "{name}");
+        assert_eq!(s.read_count, plain.read_count, "{name}");
+        assert_core_eq(&s, &plain);
+    }
+}
+
+#[test]
 fn results_do_not_depend_on_thread_count() {
     let run = |n| {
         rayon::ThreadPoolBuilder::new()

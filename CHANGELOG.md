@@ -65,15 +65,24 @@ pairs (22.9 s against 22.4 s for v2.4.0; fastp takes 66 s for QC alone).
 - Paired-end complexity keys reuse the per-mate duplication fingerprints.
 - The PhiX screen rejects k-mers with a 32 KiB bit filter that stays in L1 cache.
 
+### Dependencies
+
+- zstd 0.14, liblzma 0.4, crossterm 0.29 (now the same version ratatui uses, so only one copy is built), and the
+  latest minor/patch releases of serde, serde_json, aho-corasick, xxhash-rust, memchr, flate2, rayon, memmap2,
+  crossbeam-channel, ratatui, clap and chrono. Rust 1.88 remains the minimum.
+- GitHub Actions: actions/upload-artifact v7, actions/download-artifact v8 (now fails on an artifact digest mismatch),
+  docker/login-action v4, docker/setup-buildx-action v4.
+
 ### Internal
 
 - New modules `core::complexity`, `core::errprof` and `core::phix`.
-- 101 Rust tests. New ones cover:
+- 102 Rust tests. New ones cover:
   - the continued-fraction fit (exact on rational series);
   - extrapolation accuracy on a simulated library;
   - hash-sampling accuracy and optical grouping;
   - error-rate recovery on simulated qualities;
   - PhiX detection on both strands and across the origin;
+  - bzip2, xz and zstd input (two concatenated streams each) against plain FASTQ;
   - an end-to-end paired run with known duplicates, optical copies, PhiX pairs and error rates, checked at 1 and
     4 threads.
 - The browser/CLI parity check covers the new options.
