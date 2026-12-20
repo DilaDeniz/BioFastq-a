@@ -4,6 +4,82 @@ All notable changes to BioFastq-A are documented here.
 
 ---
 
+## [2.5.0] — 2026-12-15
+
+### Summary
+
+v2.5.0 adds analyses that FastQC, Falco and fastp do not offer and that usually need separate tools (preseq,
+Picard, an alignment to a reference or to PhiX): library-complexity extrapolation with the library size and optical
+duplicates, a reference-free sequencing error profile with quality-score calibration from the R1/R2 overlap, and a
+PhiX spike-in screen with `--remove-phix`. They run in the same single pass and cost about 2 % on 20 million read
+pairs (22.9 s against 22.4 s for v2.4.0; fastp takes 66 s for QC alone).
+
+### New features
+
+- **Library complexity** (single-end per read, paired-end per pair; `--no-complexity` to skip):
+  - distinct reads now and expected at 2×, 5× and 10× the depth, plus a yield curve from 0 to 10× the depth;
+  - below the current depth the curve comes from exact subsampling; above it, from the Good–Toulmin estimator made
+    convergent with a rational-function approximation (continued fraction from the quotient-difference
+    algorithm), as in preseq. When no stable approximation exists it falls back to the Lander–Waterman model;
+  - library size (Lander–Waterman, as Picard `EstimateLibraryComplexity`) and the share of new reads that would be
+    distinct;
+  - optical duplicates: copies of the same sequence on the same tile within `--optical-distance` pixels. The
+    default is 2500 for patterned flow cells (NovaSeq, HiSeq X/3000/4000, NextSeq 1000/2000) and 100 otherwise,
+    chosen from the instrument ID;
+  - memory stays bounded: counts are exact within a hash sample of at most about a million distinct keys, and the
+    sample shrinks by halves as needed. Results do not depend on the thread count.
+- **Error profile** (paired-end; `--no-error-profile` to skip):
+  - where the mates overlap, each base was read twice, so the two calls are compared, grouped by the quality of
+    both calls;
+  - from this comes each mate's true error rate, its error rate per cycle, its substitution spectrum, and the
+    empirical Phred of every reported quality value. No reference genome is needed, and real variants do not
+    affect it.
+- **PhiX** (`--no-phix` to skip):
+  - every read is screened against the embedded PhiX174 genome (both strands, k = 24, up to 4 windows per read);
+  - the share of PhiX reads is reported, and above 1 % the report suggests `--remove-phix`;
+  - `--remove-phix` drops PhiX reads (pairs) and counts them as a filter reason.
+- **Reports:**
+  - HTML has a "Yield of deeper sequencing" chart with a library-complexity table, quality-calibration and
+    error-by-cycle charts, a substitution table, and a PhiX card;
+  - JSON has `complexity`, `phix`, `pair.complexity` and `pair.error_profile`;
+  - TSV gains `phix_percent`, `distinct_percent`, `library_size`, `optical_duplicates_percent` and
+    `overlap_error_percent`;
+  - MultiQC gains the matching General Statistics columns.
+- **Browser build:**
+  - new options `removePhix`, `opticalDistance`, `noComplexity` and `noPhix`;
+  - a "Remove PhiX spike-in" option and a library-complexity module toggle on the page.
+
+### Fixes
+
+- **SRA/ENA read names** (`ERR194147.1 HSQ1004:134:C0D8DACXX:1:1104:3874:86238/1`):
+  - the Illumina name after the accession is now parsed, so per-tile quality, lanes and instrument detection work
+    on archive downloads;
+  - the platform is reported as "Illumina (SRA / ENA archive)".
+- Per-tile statistics are now also collected when `--umi` rewrites read names.
+
+### Performance
+
+- Merging chunk results, writing output and taking snapshots run on a separate thread, so workers no longer wait
+  for the in-order merge.
+- Illumina names are parsed in one pass, and only once per pair. Tile and lane tables use an identity hasher.
+- Paired-end complexity keys reuse the per-mate duplication fingerprints.
+- The PhiX screen rejects k-mers with a 32 KiB bit filter that stays in L1 cache.
+
+### Internal
+
+- New modules `core::complexity`, `core::errprof` and `core::phix`.
+- 101 Rust tests. New ones cover:
+  - the continued-fraction fit (exact on rational series);
+  - extrapolation accuracy on a simulated library;
+  - hash-sampling accuracy and optical grouping;
+  - error-rate recovery on simulated qualities;
+  - PhiX detection on both strands and across the origin;
+  - an end-to-end paired run with known duplicates, optical copies, PhiX pairs and error rates, checked at 1 and
+    4 threads.
+- The browser/CLI parity check covers the new options.
+
+---
+
 ## [2.4.0] — 2026-12-14
 
 ### Summary

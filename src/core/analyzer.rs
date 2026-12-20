@@ -13,13 +13,16 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::core::accum::ReadStats;
 use crate::core::adapters::AdapterSet;
+use crate::core::complexity::{ComplexitySampler, Coord};
 use crate::core::dedup;
+use crate::core::errprof::ErrorProfile;
 use crate::core::fastq::RecordRef;
 use crate::core::header::{
-    append_umi, mate_base_name, parse_illumina, parse_ont_channel, parse_ont_start_time, read_index,
+    append_umi, mate_base_name, parse_illumina, parse_ont_channel, parse_ont_start_time, read_index, IlluminaFields,
 };
 use crate::core::hll::Hll;
 use crate::core::overlap::{correct_overlap, detect_insert, revcomp_into};
+use crate::core::phix::is_phix;
 use crate::core::trim::{
     trim_record_with_hit, TrimResult, STEP_ADAPTER, STEP_OVERLAP, STEP_POLY_G, STEP_POLY_X, STEP_QUALITY,
 };
@@ -43,14 +46,72 @@ pub struct ChunkCtx {
     pub qvl_stride: u64,
     /// Serialise passing records into `ChunkResult::out`.
     pub write_output: bool,
+    /// Library-complexity sampling threshold: keys above it are only counted.
+    /// `None` = complexity is not measured (per read in this context).
+    pub complexity: Option<u64>,
 }
+
+/// Chunk settings taken from a [`FileAccumulator`]'s state.
+///
+/// Parameters from an *earlier* state of the same accumulator give identical
+/// results, so a parallel driver may process the next chunks while earlier
+/// ones are still being absorbed: exact fingerprints are folded into the
+/// sketch once the accumulator has switched to it, surplus quality-vs-length
+/// points are dropped by the current stride, and complexity keys above the
+/// current sampling threshold are discarded.
+#[derive(Clone, Copy, Debug)]
+pub struct CtxParams {
+    pub collect_fps: bool,
+    pub qvl_stride: u64,
+    pub complexity: Option<u64>,
+}
+
+impl CtxParams {
+    pub fn ctx(&self, start_index: u64, long_read: bool, write_output: bool) -> ChunkCtx {
+        ChunkCtx {
+            start_index,
+            long_read,
+            collect_fps: self.collect_fps,
+            qvl_stride: self.qvl_stride,
+            write_output,
+            complexity: self.complexity,
+        }
+    }
+}
+
+/// Multiply-rotate hasher for small integer keys updated once per read.
+#[derive(Default, Clone, Copy)]
+pub struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 /// Header-derived and sampled data for one chunk.
 #[derive(Debug, Default)]
 pub struct Extras {
-    pub tiles: HashMap<u32, (u64, u64)>,
+    pub tiles: FastMap<u32, (u64, u64)>,
     /// lane → (reads, phred_sum, bases)
-    pub lanes: HashMap<u32, (u64, u64, u64)>,
+    pub lanes: FastMap<u32, (u64, u64, u64)>,
     pub chastity_failed: u64,
     pub ont_channels: HashMap<u32, u64>,
     /// 5-minute slot (unix_secs / 300) → reads
@@ -62,6 +123,12 @@ pub struct Extras {
     pub overrep: Vec<[u8; DUP_KEY_LEN]>,
     pub fps: Vec<u64>,
     pub hll: Option<Hll>,
+    /// Sampled complexity keys with tile coordinates, in input order.
+    pub cx: Vec<(u64, Coord)>,
+    /// Reads whose complexity key was above the sampling threshold.
+    pub cx_skipped: u64,
+    /// Input reads matching the PhiX genome.
+    pub phix_reads: u64,
 }
 
 /// Result of analysing one chunk of single-end records (or one mate).
@@ -80,7 +147,7 @@ pub struct ChunkResult {
     pub input_records: u64,
 }
 
-/// Paired-end summary accumulated per chunk.
+/// Paired-end summary accumulated per chunk (and, merged in order, per run).
 #[derive(Debug, Default, Clone)]
 pub struct PairAccum {
     pub pairs: u64,
@@ -88,9 +155,31 @@ pub struct PairAccum {
     pub overlapping: u64,
     pub insert_hist: Vec<u64>,
     pub name_mismatches: u64,
+    /// Chunk level: sampled pair keys and the count of unsampled ones.
+    pub cx: Vec<(u64, Coord)>,
+    pub cx_skipped: u64,
+    /// Run level: pair-key complexity sampler (`None` when disabled).
+    pub complexity: Option<Box<ComplexitySampler>>,
+    pub optical_distance: Option<u32>,
+    pub errors: ErrorProfile,
 }
 
 impl PairAccum {
+    /// Run-level accumulator for `an`'s settings.
+    pub fn for_run(an: &Analyzer) -> Self {
+        PairAccum {
+            complexity: an.cfg.flags.complexity.then(|| Box::new(ComplexitySampler::new())),
+            optical_distance: an.cfg.optical_distance,
+            ..Default::default()
+        }
+    }
+
+    /// Sampling threshold for chunk contexts.
+    pub fn complexity_threshold(&self) -> Option<u64> {
+        self.complexity.as_ref().map(|s| s.threshold())
+    }
+
+    /// Merge a chunk. Chunks must be merged in input order.
     pub fn merge(&mut self, o: &PairAccum) {
         self.pairs += o.pairs;
         self.pairs_passed += o.pairs_passed;
@@ -102,6 +191,13 @@ impl PairAccum {
         for (d, s) in self.insert_hist.iter_mut().zip(&o.insert_hist) {
             *d += s;
         }
+        if let Some(cx) = self.complexity.as_mut() {
+            cx.skip(o.cx_skipped);
+            for &(k, c) in &o.cx {
+                cx.insert(k, c);
+            }
+        }
+        self.errors.merge(&o.errors);
     }
 }
 
@@ -177,10 +273,20 @@ impl Analyzer {
             }
             match self.prepare(&raw, &rec, None, &mut r) {
                 TrimResult::Drop(reason) => r.filter.add(reason),
-                _ if dup => r.filter.add(FilterReason::Duplicate),
+                TrimResult::Keep { start, end, .. } if dup => {
+                    // Still part of the library: counted for complexity.
+                    if let Some(th) = ctx.complexity {
+                        let key = read_key(&rec.seq[start..end]);
+                        let coord = || coord_of(parse_illumina(raw.id).as_ref());
+                        sample_key(th, key, coord, &mut r.extras);
+                    }
+                    r.filter.add(FilterReason::Duplicate)
+                }
                 keep => {
                     r.trim.umi_extracted += has_umi as u64;
-                    self.accept(&ctx, gidx, &rec, keep, &mut r)
+                    // Header fields come from the raw name (a UMI adds a field).
+                    let hdr = self.needs_header(&ctx).then(|| parse_illumina(raw.id)).flatten();
+                    self.accept(&ctx, gidx, &rec, keep, Known { header: hdr.as_ref(), key: None }, &mut r)
                 }
             }
         }
@@ -208,6 +314,10 @@ impl Analyzer {
         let mut r1 = self.new_chunk(&ctx);
         let mut r2 = self.new_chunk(&ctx);
         let mut pair = PairAccum::default();
+        // Complexity is measured per pair here, not per mate.
+        let cx = ctx.complexity;
+        let ctx = ChunkCtx { complexity: None, ..ctx };
+        let err_profile = self.cfg.flags.error_profile;
         let mut rc = Vec::new();
         let umi = self.umi();
         let correction = self.processing && self.cfg.correction;
@@ -222,6 +332,7 @@ impl Analyzer {
 
             let (mut wa, mut wb) = (a, b);
             let mut has_umi = false;
+            let mut cycles = (0, 0);
             if let Some(u) = umi {
                 let (code, strip1, strip2) = match u.loc {
                     UmiLoc::Read1 => (&a.seq[..u.len.min(a.seq.len())], u.len + u.skip, 0),
@@ -232,6 +343,7 @@ impl Analyzer {
                     wa = with_umi(a, strip1, code, &u.prefix, &mut id1);
                     wb = with_umi(b, strip2, code, &u.prefix, &mut id2);
                     has_umi = true;
+                    cycles = (strip1.min(a.seq.len()), strip2.min(b.seq.len()));
                 }
             }
 
@@ -244,6 +356,9 @@ impl Analyzer {
                     pair.insert_hist.resize(bucket + 1, 0);
                 }
                 pair.insert_hist[bucket] += 1;
+                if let (true, Some(qa), Some(qb)) = (err_profile, wa.qual, wb.qual) {
+                    pair.errors.add_pair(ins, (wa.seq, qa, cycles.0), (wb.seq, qb, cycles.1));
+                }
             }
 
             let mut corrected = (0, 0);
@@ -264,7 +379,32 @@ impl Analyzer {
             let cut = if self.processing && self.cfg.trim_adapters { insert } else { None };
             let t1 = self.prepare(&a, &wa, cut, &mut r1);
             let t2 = self.prepare(&b, &wb, cut, &mut r2);
+            // R1's raw name, parsed once for both mates (same cluster).
+            let both_kept = matches!((t1, t2), (TrimResult::Keep { .. }, TrimResult::Keep { .. }));
+            let hdr = (both_kept && (cx.is_some() || self.needs_header(&ctx))).then(|| parse_illumina(a.id)).flatten();
+            // Mate keys, shared by the pair's complexity key and the per-mate duplication statistics.
+            let mut keys = (None, None);
+            if let (
+                Some(th),
+                TrimResult::Keep { start: s1, end: e1, .. },
+                TrimResult::Keep { start: s2, end: e2, .. },
+            ) = (cx, t1, t2)
+            {
+                let (k1, k2) = (read_key(&wa.seq[s1..e1]), read_key(&wb.seq[s2..e2]));
+                keys = (Some(k1), Some(k2));
+                let key = pair_key(k1, k2);
+                if key <= th {
+                    pair.cx.push((key, coord_of(hdr.as_ref())));
+                } else {
+                    pair.cx_skipped += 1;
+                }
+            }
+            let phix = TrimResult::Drop(FilterReason::Phix);
             match (t1, t2) {
+                _ if t1 == phix || t2 == phix => {
+                    r1.filter.add(FilterReason::Phix);
+                    r2.filter.add(FilterReason::Phix);
+                }
                 (TrimResult::Keep { .. }, TrimResult::Keep { .. }) if dup => {
                     r1.filter.add(FilterReason::Duplicate);
                     r2.filter.add(FilterReason::Duplicate);
@@ -276,8 +416,9 @@ impl Analyzer {
                         res.trim.bases_corrected += n as u64;
                         res.trim.reads_corrected += (n > 0) as u64;
                     }
-                    self.accept(&ctx, gidx, &wa, t1, &mut r1);
-                    self.accept(&ctx, gidx, &wb, t2, &mut r2);
+                    let h = hdr.as_ref();
+                    self.accept(&ctx, gidx, &wa, t1, Known { header: h, key: keys.0 }, &mut r1);
+                    self.accept(&ctx, gidx, &wb, t2, Known { header: h, key: keys.1 }, &mut r2);
                 }
                 _ => {
                     for (t, res) in [(t1, &mut r1), (t2, &mut r2)] {
@@ -325,6 +466,8 @@ impl Analyzer {
     #[inline]
     fn prepare(&self, raw: &RecordRef, rec: &RecordRef, overlap_cut: Option<usize>, r: &mut ChunkResult) -> TrimResult {
         r.input_records += 1;
+        let phix = self.cfg.flags.phix_screen && is_phix(raw.seq);
+        r.extras.phix_reads += phix as u64;
         if !self.processing {
             return TrimResult::Keep { start: 0, end: rec.seq.len(), adapter: None, steps: 0 };
         }
@@ -338,13 +481,23 @@ impl Analyzer {
                 known = Some(hit);
             }
         }
+        if phix && self.cfg.remove_phix {
+            return TrimResult::Drop(FilterReason::Phix);
+        }
         trim_record_with_hit(rec.seq, rec.qual, &self.cfg, &self.adapters, overlap_cut, known)
+    }
+
+    /// Whether [`Self::accept`] uses the parsed Illumina header.
+    #[inline]
+    fn needs_header(&self, ctx: &ChunkCtx) -> bool {
+        self.cfg.flags.per_tile_quality || ctx.complexity.is_some()
     }
 
     /// Account a passing read: main stats, trimming stats, header extras, output.
     #[inline]
-    fn accept(&self, ctx: &ChunkCtx, gidx: u64, rec: &RecordRef, t: TrimResult, r: &mut ChunkResult) {
+    fn accept(&self, ctx: &ChunkCtx, gidx: u64, rec: &RecordRef, t: TrimResult, known: Known, r: &mut ChunkResult) {
         let TrimResult::Keep { start, end, adapter, steps } = t else { return };
+        let Known { header: hdr, key } = known;
         let flags = &self.cfg.flags;
         let seq = &rec.seq[start..end];
         let qual = rec.qual.map(|q| &q[start..end]);
@@ -384,7 +537,7 @@ impl Analyzer {
         let ex = &mut r.extras;
         let sampled = gidx < OVERREP_SAMPLE as u64;
         if flags.per_tile_quality {
-            if let Some(f) = parse_illumina(rec.id) {
+            if let Some(f) = hdr {
                 let t = ex.tiles.entry(f.tile).or_insert((0, 0));
                 t.0 += summary.qual_sum;
                 t.1 += summary.qual_len as u64;
@@ -427,11 +580,16 @@ impl Analyzer {
             key[..key_len].copy_from_slice(&seq[..key_len]);
             ex.overrep.push(key);
         }
-        if flags.duplication_check {
-            let fp = xxh3_64(&seq[..key_len]);
-            match ex.hll.as_mut() {
-                Some(h) => h.insert_hash(fp),
-                None => ex.fps.push(fp),
+        if flags.duplication_check || ctx.complexity.is_some() {
+            let fp = key.unwrap_or_else(|| read_key(seq));
+            if flags.duplication_check {
+                match ex.hll.as_mut() {
+                    Some(h) => h.insert_hash(fp),
+                    None => ex.fps.push(fp),
+                }
+            }
+            if let Some(th) = ctx.complexity {
+                sample_key(th, fp, || coord_of(hdr), ex);
             }
         }
 
@@ -471,6 +629,50 @@ fn with_umi<'b>(rec: RecordRef<'b>, strip: usize, umi: &[u8], prefix: &str, id_b
     append_umi(rec.id, prefix, umi, id_buf);
     let s = strip.min(rec.seq.len());
     RecordRef { id: id_buf, seq: &rec.seq[s..], qual: rec.qual.map(|q| &q[s..]) }
+}
+
+/// What the caller of [`Analyzer::accept`] already computed for the read.
+#[derive(Clone, Copy)]
+struct Known<'h, 'n> {
+    /// The read's parsed Illumina name, when [`Analyzer::needs_header`].
+    header: Option<&'h IlluminaFields<'n>>,
+    /// Its duplication key ([`read_key`] of the kept bases).
+    key: Option<u64>,
+}
+
+/// Complexity key of a (trimmed) read: its first [`DUP_KEY_LEN`] bases, the
+/// same key as the duplication statistics.
+#[inline]
+fn read_key(seq: &[u8]) -> u64 {
+    xxh3_64(&seq[..seq.len().min(DUP_KEY_LEN)])
+}
+
+/// Complexity key of a pair from its mates' keys (ordered: R1/R2 swapped is
+/// another molecule), mixed so that every bit of the result is uniform.
+#[inline]
+fn pair_key(k1: u64, k2: u64) -> u64 {
+    // moremur finaliser of an asymmetric combination.
+    let mut x = k1 ^ k2.rotate_left(32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x3c79_ac49_2ba7_b653);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0x1c69_b3f7_4ac4_ae35);
+    x ^ (x >> 27)
+}
+
+/// Tile coordinates of a read, if its name is an Illumina name.
+#[inline]
+fn coord_of(hdr: Option<&IlluminaFields>) -> Coord {
+    hdr.map_or(Coord::NONE, |f| Coord::new(f.lane, f.tile, f.x, f.y))
+}
+
+#[inline]
+fn sample_key(threshold: u64, key: u64, coord: impl FnOnce() -> Coord, ex: &mut Extras) {
+    if key <= threshold {
+        ex.cx.push((key, coord()));
+    } else {
+        ex.cx_skipped += 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -520,6 +722,12 @@ pub struct FileAccumulator {
     pub hll: Hll,
     pub dup_sample: HashMap<u64, u32, BuildHasherDefault<IdentityHasher>>,
     pub dup_sample_count: u64,
+    /// Read-level complexity sampler (single-end; `None` in paired-end mode,
+    /// where pairs are sampled instead).
+    pub complexity: Option<ComplexitySampler>,
+    pub optical_distance: Option<u32>,
+    pub phix_screen: bool,
+    pub phix_reads: u64,
     pub input_records: u64,
     pub malformed: u64,
 }
@@ -548,6 +756,10 @@ impl FileAccumulator {
             hll: Hll::new(),
             dup_sample: HashMap::default(),
             dup_sample_count: 0,
+            complexity: an.cfg.flags.complexity.then(ComplexitySampler::new),
+            optical_distance: an.cfg.optical_distance,
+            phix_screen: an.cfg.flags.phix_screen,
+            phix_reads: 0,
             input_records: 0,
             malformed: 0,
         }
@@ -555,12 +767,15 @@ impl FileAccumulator {
 
     /// Context for a chunk starting at `start_index`.
     pub fn ctx(&self, start_index: u64, long_read: bool, write_output: bool) -> ChunkCtx {
-        ChunkCtx {
-            start_index,
-            long_read,
+        self.params().ctx(start_index, long_read, write_output)
+    }
+
+    /// The state-dependent part of chunk contexts.
+    pub fn params(&self) -> CtxParams {
+        CtxParams {
             collect_fps: self.exact_fps.is_some(),
             qvl_stride: self.qvl_stride,
-            write_output,
+            complexity: self.complexity.as_ref().map(|s| s.threshold()),
         }
     }
 
@@ -590,6 +805,13 @@ impl FileAccumulator {
             e.2 += v.2;
         }
         self.chastity_failed += ex.chastity_failed;
+        self.phix_reads += ex.phix_reads;
+        if let Some(cx) = self.complexity.as_mut() {
+            cx.skip(ex.cx_skipped);
+            for (k, c) in ex.cx {
+                cx.insert(k, c);
+            }
+        }
         for (k, v) in ex.ont_channels {
             *self.ont_channels.entry(k).or_insert(0) += v;
         }

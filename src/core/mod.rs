@@ -3,11 +3,14 @@
 pub mod accum;
 pub mod adapters;
 pub mod analyzer;
+pub mod complexity;
 pub mod dedup;
+pub mod errprof;
 pub mod fastq;
 pub mod header;
 pub mod hll;
 pub mod overlap;
+pub mod phix;
 pub mod qc;
 pub mod trim;
 

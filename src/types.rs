@@ -109,6 +109,12 @@ pub struct FeatureFlags {
     pub per_tile_quality: bool,
     pub overrep_sequences: bool,
     pub adapter_detection: bool,
+    /// Library complexity (yield curve, library size, optical duplicates).
+    pub complexity: bool,
+    /// PhiX spike-in screen.
+    pub phix_screen: bool,
+    /// Paired-end: error profile from the R1/R2 overlap.
+    pub error_profile: bool,
     pub html_report: bool,
     pub json_report: bool,
 }
@@ -121,6 +127,9 @@ impl Default for FeatureFlags {
             per_tile_quality: true,
             overrep_sequences: true,
             adapter_detection: true,
+            complexity: true,
+            phix_screen: true,
+            error_profile: true,
             html_report: true,
             json_report: true,
         }
@@ -211,6 +220,10 @@ pub struct ProcessConfig {
     pub dedup: bool,
     /// Move a unique molecular identifier into the read name.
     pub umi: Option<UmiConfig>,
+    /// Discard reads (pairs) from the PhiX spike-in.
+    pub remove_phix: bool,
+    /// Pixel distance for optical duplicates; `None` = by instrument (100 or 2500).
+    pub optical_distance: Option<u32>,
 }
 
 /// Where a UMI is read from.
@@ -300,6 +313,8 @@ impl Default for ProcessConfig {
             correction: false,
             dedup: false,
             umi: None,
+            remove_phix: false,
+            optical_distance: None,
         }
     }
 }
@@ -326,6 +341,7 @@ impl ProcessConfig {
             || self.correction
             || self.dedup
             || self.umi.is_some()
+            || self.remove_phix
     }
 
     pub fn effective_min_length(&self) -> u64 {
@@ -350,6 +366,8 @@ pub enum FilterReason {
     MateFiltered,
     /// An identical read (pair) occurred earlier in the input (`--dedup`).
     Duplicate,
+    /// The read (pair) comes from the PhiX spike-in (`--remove-phix`).
+    Phix,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -362,6 +380,7 @@ pub struct FilterStats {
     pub low_complexity: u64,
     pub mate_filtered: u64,
     pub duplicate: u64,
+    pub phix: u64,
 }
 
 impl FilterStats {
@@ -375,6 +394,7 @@ impl FilterStats {
             FilterReason::LowComplexity => self.low_complexity += 1,
             FilterReason::MateFiltered => self.mate_filtered += 1,
             FilterReason::Duplicate => self.duplicate += 1,
+            FilterReason::Phix => self.phix += 1,
         }
     }
     pub fn merge(&mut self, o: &FilterStats) {
@@ -386,6 +406,7 @@ impl FilterStats {
         self.low_complexity += o.low_complexity;
         self.mate_filtered += o.mate_filtered;
         self.duplicate += o.duplicate;
+        self.phix += o.phix;
     }
     pub fn total(&self) -> u64 {
         self.too_short
@@ -396,6 +417,7 @@ impl FilterStats {
             + self.low_complexity
             + self.mate_filtered
             + self.duplicate
+            + self.phix
     }
     pub fn rows(&self) -> Vec<(&'static str, u64)> {
         vec![
@@ -407,6 +429,7 @@ impl FilterStats {
             ("Low complexity", self.low_complexity),
             ("Mate filtered (paired)", self.mate_filtered),
             ("Duplicate (--dedup)", self.duplicate),
+            ("PhiX (--remove-phix)", self.phix),
         ]
     }
 }
@@ -478,6 +501,77 @@ pub struct HeaderInfo {
     pub barcode_sampled_reads: u64,
 }
 
+/// Optical (clustering) vs PCR duplicates among sampled duplicate reads.
+#[derive(Clone, Debug, Serialize)]
+pub struct OpticalStats {
+    /// Maximum |Δx| and |Δy| (pixels, same tile) for an optical duplicate.
+    pub distance: u32,
+    /// Duplicate copies with known tile coordinates that were examined.
+    pub duplicates_examined: u64,
+    pub optical_duplicates: u64,
+    pub optical_pct: f64,
+}
+
+/// Library complexity: distinct molecules and the expected yield of deeper sequencing.
+#[derive(Clone, Debug, Serialize)]
+pub struct ComplexityStats {
+    /// Extrapolation model: `rational function (Good–Toulmin)` or `Lander–Waterman`.
+    pub method: String,
+    /// Reads (pairs) analysed.
+    pub reads: u64,
+    pub distinct_estimate: u64,
+    /// Fraction of distinct keys sampled (1 = exact).
+    pub sampling_rate: f64,
+    pub sampled_keys: u64,
+    /// Estimated number of distinct molecules in the library (Lander–Waterman).
+    pub library_size: Option<f64>,
+    /// (reads, expected distinct reads) from 0 to 10× the current depth.
+    pub curve: Vec<(f64, f64)>,
+    /// (depth multiplier, expected distinct reads) at 2×, 5× and 10×.
+    pub projections: Vec<(f64, f64)>,
+    /// (copies j, sampled sequences seen exactly j times), j = 1..50.
+    pub count_histogram: Vec<(u32, u64)>,
+    pub optical: Option<OpticalStats>,
+}
+
+impl ComplexityStats {
+    /// Expected distinct reads at `m` × the current depth, from the projections.
+    pub fn projected(&self, m: f64) -> Option<f64> {
+        self.projections.iter().find(|p| (p.0 - m).abs() < 1e-9).map(|p| p.1)
+    }
+    /// % of new reads that would be distinct if sequencing continued
+    /// (slope of the curve just above the current depth).
+    pub fn marginal_distinct_pct(&self) -> Option<f64> {
+        let i = self.curve.iter().position(|p| p.0 > self.reads as f64)?;
+        let (a, b) = (self.curve[i - 1], self.curve[i]);
+        (b.0 > a.0).then(|| ((b.1 - a.1) / (b.0 - a.0) * 100.0).clamp(0.0, 100.0))
+    }
+}
+
+/// Reference-free error profile from the R1/R2 overlap (index 0 = R1, 1 = R2).
+#[derive(Clone, Debug, Serialize)]
+pub struct ErrorProfileStats {
+    /// Overlapping pairs analysed.
+    pub pairs: u64,
+    /// Overlapping base pairs compared, and how many disagreed.
+    pub overlap_bases: u64,
+    pub mismatches: u64,
+    pub mismatch_pct: f64,
+    /// Reference quality value: the most accurate one, measured from base
+    /// pairs where both calls have it; other calls are measured against it.
+    pub reference_quality: u8,
+    /// Estimated error rate (%) of reference-quality calls.
+    pub reference_error_pct: f64,
+    /// Estimated error rate (%) of each read's overlapping bases.
+    pub error_pct: [f64; 2],
+    /// Per mate: (reported Phred, empirical Phred, bases).
+    pub calibration: [Vec<(u8, f64, u64)>; 2],
+    /// Per mate: estimated error rate (%) per cycle (NaN = too few bases).
+    pub cycle_error_pct: [Vec<f64>; 2],
+    /// Per mate: substitutions[true][called] (A, C, G, T).
+    pub substitutions: [[[u64; 4]; 4]; 2],
+}
+
 /// Paired-end summary computed from R1/R2 overlap analysis.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PairStats {
@@ -487,6 +581,9 @@ pub struct PairStats {
     /// Count per insert size (index = bp); last bucket = ≥ MAX_INSERT_SIZE.
     pub insert_size_hist: Vec<u64>,
     pub name_mismatches: u64,
+    /// Pair-level library complexity (both mates form the key).
+    pub complexity: Option<ComplexityStats>,
+    pub error_profile: Option<ErrorProfileStats>,
 }
 
 impl PairStats {
@@ -574,6 +671,10 @@ pub struct FileStats {
     pub dup_rate_pct: f64,
     pub dup_method: String,
     pub distinct_fingerprints: u64,
+    /// Library complexity (single-end; paired-end runs report it per pair).
+    pub complexity: Option<ComplexityStats>,
+    /// Input reads matching the PhiX genome (`None` when the screen is off).
+    pub phix_reads: Option<u64>,
     // Per-tile / lane (Illumina)
     pub per_tile_quality: HashMap<u32, (u64, u64)>,
     pub lanes: Vec<LaneStats>,
@@ -648,6 +749,8 @@ impl FileStats {
             dup_rate_pct: 0.0,
             dup_method: String::new(),
             distinct_fingerprints: 0,
+            complexity: None,
+            phix_reads: None,
             per_tile_quality: HashMap::new(),
             lanes: Vec::new(),
             base_composition: Vec::new(),

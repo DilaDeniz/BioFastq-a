@@ -74,7 +74,10 @@ impl Analysis {
     /// | `maxEe`, `lowComplexity` | `--max-ee`, `--low-complexity` | number |
     /// | `dedup` | `--dedup` (keep the first copy of identical reads) | bool |
     /// | `umi`, `umiPrefix` | `--umi` (`"read1:8"`, `"read1:8:2"`, `"index"`), `--umi-prefix` | string |
+    /// | `removePhix` | `--remove-phix` (drop PhiX spike-in reads) | bool |
+    /// | `opticalDistance` | `--optical-distance` (pixels) | integer |
     /// | `noKmer`, `noDup`, `noOverrep`, `noAdapters`, `noTiles` | `--no-kmer`, `--no-duplication`, `--no-overrep`, `--no-adapter`, `--no-per-tile` | bool |
+    /// | `noComplexity`, `noPhix` | `--no-complexity`, `--no-phix` | bool |
     #[wasm_bindgen(constructor)]
     pub fn new(data: &[u8], filename: &str, options: &str) -> Result<Analysis, JsError> {
         let t0 = js_sys::Date::now();
@@ -293,6 +296,10 @@ pub fn parse_options(options: &str, filename: &str) -> Result<(ProcessConfig, St
         "noOverrep",
         "noAdapters",
         "noTiles",
+        "removePhix",
+        "opticalDistance",
+        "noComplexity",
+        "noPhix",
     ];
     if let Some(k) = o.keys().find(|k| !KNOWN.contains(&k.as_str())) {
         return Err(format!("unknown option '{k}'"));
@@ -445,6 +452,15 @@ pub fn parse_options(options: &str, filename: &str) -> Result<(ProcessConfig, St
         cfg.trim_output = true;
         args.push("--dedup".into());
     }
+    if flag("removePhix") {
+        cfg.remove_phix = true;
+        cfg.trim_output = true;
+        args.push("--remove-phix".into());
+    }
+    if let Some(d) = small("opticalDistance", 1_000_000)? {
+        cfg.optical_distance = Some(d as u32);
+        args.push(format!("--optical-distance {d}"));
+    }
     let text = |k: &str| -> Result<Option<&str>, String> {
         match o.get(k) {
             None | Some(Value::Null) => Ok(None),
@@ -476,12 +492,16 @@ pub fn parse_options(options: &str, filename: &str) -> Result<(ProcessConfig, St
         ("noOverrep", "--no-overrep", &mut flags.overrep_sequences),
         ("noAdapters", "--no-adapter", &mut flags.adapter_detection),
         ("noTiles", "--no-per-tile", &mut flags.per_tile_quality),
+        ("noComplexity", "--no-complexity", &mut flags.complexity),
+        ("noPhix", "--no-phix", &mut flags.phix_screen),
     ] {
         if flag(key) {
             *slot = false;
             args.push(cli.into());
         }
     }
+    // As on the command line, removing PhiX needs the screen.
+    flags.phix_screen |= cfg.remove_phix;
     cfg.flags = flags;
     Ok((cfg, args.join(" ")))
 }

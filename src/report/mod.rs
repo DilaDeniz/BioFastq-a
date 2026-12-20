@@ -8,7 +8,10 @@ pub mod html;
 
 use serde_json::{json, Map, Value};
 
-use crate::types::{common_stem, file_stem, format_number, FileStats, QcStatus, EE_BIN_LABELS, KMER_K};
+use crate::types::{
+    common_stem, file_stem, format_number, ComplexityStats, ErrorProfileStats, FileStats, QcStatus, EE_BIN_LABELS,
+    KMER_K,
+};
 
 pub use html::{render_batch_html, render_html};
 
@@ -173,21 +176,31 @@ pub fn file_json(f: &FileStats) -> Value {
     if let Some(b) = &f.before_trim {
         o.insert("before_processing".into(), summary_json(b));
     }
+    if let Some(n) = f.phix_reads {
+        o.insert("phix".into(), json!({"reads": n, "percent": r4(n as f64 / f.input_reads().max(1) as f64 * 100.0)}));
+    }
+    if let Some(c) = &f.complexity {
+        o.insert("complexity".into(), complexity_json(c));
+    }
     if let Some(p) = &f.pair {
         let ins = p.insert_summary();
-        o.insert(
-            "pair".into(),
-            json!({
-                "pairs": p.pairs,
-                "pairs_passed": p.pairs_passed,
-                "overlapping_pairs": p.overlapping_pairs,
-                "overlap_percent": r2(p.overlap_pct()),
-                "insert_size_mean": ins.map(|i| r2(i.0)),
-                "insert_size_median": ins.map(|i| i.1),
-                "insert_size_mode": ins.map(|i| i.2),
-                "name_mismatches": p.name_mismatches,
-            }),
-        );
+        let mut pj = json!({
+            "pairs": p.pairs,
+            "pairs_passed": p.pairs_passed,
+            "overlapping_pairs": p.overlapping_pairs,
+            "overlap_percent": r2(p.overlap_pct()),
+            "insert_size_mean": ins.map(|i| r2(i.0)),
+            "insert_size_median": ins.map(|i| i.1),
+            "insert_size_mode": ins.map(|i| i.2),
+            "name_mismatches": p.name_mismatches,
+        });
+        if let Some(c) = &p.complexity {
+            pj["complexity"] = complexity_json(c);
+        }
+        if let Some(e) = &p.error_profile {
+            pj["error_profile"] = error_profile_json(e);
+        }
+        o.insert("pair".into(), pj);
     }
     let ee: Map<String, Value> =
         EE_BIN_LABELS.iter().zip(&f.expected_errors_hist).map(|(l, &c)| (l.to_string(), json!(c))).collect();
@@ -208,6 +221,60 @@ pub fn file_json(f: &FileStats) -> Value {
         }),
     );
     Value::Object(o)
+}
+
+/// Library complexity section of the JSON report.
+pub fn complexity_json(c: &ComplexityStats) -> Value {
+    let proj: Map<String, Value> =
+        c.projections.iter().map(|&(m, d)| (format!("{m}x"), json!(d.round() as u64))).collect();
+    json!({
+        "method": c.method,
+        "reads": c.reads,
+        "distinct_reads_estimate": c.distinct_estimate,
+        "sampling_rate": c.sampling_rate,
+        "library_size_estimate": c.library_size.map(|x| x.round() as u64),
+        "projected_distinct_reads": proj,
+        "marginal_distinct_percent": c.marginal_distinct_pct().map(r2),
+        "curve_reads_distinct": c.curve.iter().map(|&(x, y)| [x as u64, y as u64]).collect::<Vec<_>>(),
+        "count_histogram": c.count_histogram,
+        "optical_duplicates": c.optical.as_ref().map(|o| json!({
+            "distance_pixels": o.distance,
+            "duplicates_examined": o.duplicates_examined,
+            "optical": o.optical_duplicates,
+            "optical_percent": r2(o.optical_pct),
+        })),
+    })
+}
+
+/// Overlap error-profile section of the JSON report.
+pub fn error_profile_json(e: &ErrorProfileStats) -> Value {
+    const B: [char; 4] = ['A', 'C', 'G', 'T'];
+    let mate = |m: usize| {
+        let mut subs = Map::new();
+        for (t, row) in e.substitutions[m].iter().enumerate() {
+            for (c, &n) in row.iter().enumerate() {
+                if t != c {
+                    subs.insert(format!("{}>{}", B[t], B[c]), json!(n));
+                }
+            }
+        }
+        json!({
+            "error_percent": r4(e.error_pct[m]),
+            "calibration": e.calibration[m].iter().map(|&(q, emp, n)| json!({"reported": q, "empirical": r2(emp), "bases": n})).collect::<Vec<_>>(),
+            "cycle_error_percent": e.cycle_error_pct[m].iter().map(|&v| v.is_finite().then(|| r4(v))).collect::<Vec<_>>(),
+            "substitutions": subs,
+        })
+    };
+    json!({
+        "overlapping_pairs": e.pairs,
+        "overlap_bases": e.overlap_bases,
+        "mismatches": e.mismatches,
+        "mismatch_percent": r4(e.mismatch_pct),
+        "reference_quality": e.reference_quality,
+        "reference_error_percent": r4(e.reference_error_pct),
+        "read1": mate(0),
+        "read2": mate(1),
+    })
 }
 
 /// Complete JSON document for a run.
@@ -245,6 +312,21 @@ pub fn render_multiqc(files: &[&FileStats]) -> String {
             m.insert("percent_duplicates".into(), json!(r2(f.dup_rate_pct)));
         }
         m.insert("n50".into(), json!(n50));
+        if let Some(p) = phix_pct(f) {
+            m.insert("percent_phix".into(), json!(r4(p)));
+        }
+        if let Some(c) = complexity_of(f) {
+            m.insert("percent_distinct".into(), json!(r2(c.distinct_estimate as f64 / c.reads.max(1) as f64 * 100.0)));
+            if let Some(x) = c.library_size {
+                m.insert("library_size".into(), json!(x.round()));
+            }
+            if let Some(o) = &c.optical {
+                m.insert("percent_optical_duplicates".into(), json!(r2(o.optical_pct)));
+            }
+        }
+        if let Some(e) = overlap_error_pct(f) {
+            m.insert("percent_overlap_error".into(), json!(r4(e)));
+        }
         if f.before_trim.is_some() {
             m.insert("percent_passing_filter".into(), json!(r2(100.0 - f.filtered_pct())));
         }
@@ -260,6 +342,11 @@ pub fn render_multiqc(files: &[&FileStats]) -> String {
         "percent_duplicates": {"title": "% Dups", "description": "Duplicate reads (%)", "min": 0, "max": 100, "suffix": "%", "format": "{:.1f}", "scale": "RdYlGn-rev"},
         "total_bases": {"title": "Bases", "description": "Total bases", "format": "{:,.0f}", "shared_key": "base_count", "hidden": true},
         "n50": {"title": "N50", "description": "N50 read length (bp)", "suffix": " bp", "format": "{:,.0f}", "hidden": true},
+        "percent_phix": {"title": "% PhiX", "description": "Reads from the PhiX spike-in (%)", "min": 0, "suffix": "%", "format": "{:.2f}", "scale": "OrRd", "hidden": true},
+        "percent_distinct": {"title": "% Distinct", "description": "Distinct reads (pairs for paired-end), from library-complexity sampling (%)", "min": 0, "max": 100, "suffix": "%", "format": "{:.1f}", "scale": "RdYlGn"},
+        "library_size": {"title": "Library size", "description": "Estimated number of distinct molecules in the library (Lander–Waterman)", "format": "{:,.0f}", "scale": "Purples", "hidden": true},
+        "percent_optical_duplicates": {"title": "% Optical", "description": "Duplicates that are optical (close on the same tile) (%)", "min": 0, "max": 100, "suffix": "%", "format": "{:.1f}", "scale": "OrRd", "hidden": true},
+        "percent_overlap_error": {"title": "% Error", "description": "Sequencing error rate measured where the mates overlap, without a reference (%)", "min": 0, "suffix": "%", "format": "{:.3f}", "scale": "OrRd"},
         "percent_passing_filter": {"title": "% Pass", "description": "Reads passing trimming/filtering (%)", "min": 0, "max": 100, "suffix": "%", "format": "{:.1f}"},
     });
     serde_json::to_string_pretty(&json!({
@@ -291,10 +378,36 @@ pub const TSV_HEADER: &[&str] = &[
     "adapter_reads_percent",
     "duplication_percent",
     "reads_filtered",
+    "phix_percent",
+    "distinct_percent",
+    "library_size",
+    "optical_duplicates_percent",
+    "overlap_error_percent",
     "status",
     "warn_modules",
     "fail_modules",
 ];
+
+/// Library complexity of a file: its own, or the pair's for a mate.
+pub fn complexity_of(f: &FileStats) -> Option<&ComplexityStats> {
+    f.complexity.as_ref().or_else(|| f.pair.as_ref()?.complexity.as_ref())
+}
+
+/// Percentage of input reads that are PhiX, when screened.
+pub fn phix_pct(f: &FileStats) -> Option<f64> {
+    f.phix_reads.map(|n| n as f64 / f.input_reads().max(1) as f64 * 100.0)
+}
+
+/// This mate's error rate measured in R1/R2 overlaps.
+pub fn overlap_error_pct(f: &FileStats) -> Option<f64> {
+    let e = f.pair.as_ref()?.error_profile.as_ref()?;
+    let m = usize::from(f.mate? == 2);
+    Some(e.error_pct[m]).filter(|x| x.is_finite())
+}
+
+fn opt(v: Option<f64>, digits: usize) -> String {
+    v.map(|x| format!("{x:.digits$}")).unwrap_or_else(|| "NA".into())
+}
 
 /// One row per file, tab-separated, with a header line.
 pub fn render_tsv(files: &[&FileStats]) -> String {
@@ -328,6 +441,11 @@ pub fn render_tsv(files: &[&FileStats]) -> String {
             format!("{:.2}", f.adapter_pct()),
             if f.dup_method.is_empty() { "NA".into() } else { format!("{:.2}", f.dup_rate_pct) },
             f.reads_filtered.to_string(),
+            opt(phix_pct(f), 3),
+            opt(complexity_of(f).map(|c| c.distinct_estimate as f64 / c.reads.max(1) as f64 * 100.0), 2),
+            opt(complexity_of(f).and_then(|c| c.library_size), 0),
+            opt(complexity_of(f).and_then(|c| c.optical.as_ref()).map(|o| o.optical_pct), 2),
+            opt(overlap_error_pct(f), 4),
             status_str(f.worst_status()).to_string(),
             mods(QcStatus::Warn),
             mods(QcStatus::Fail),
@@ -392,6 +510,12 @@ pub fn suggest_parameters(f: &FileStats) -> Vec<Suggestion> {
                 "--poly-g",
                 format!("G rises to {tail_g:.0}% over the last 10 bp (vs {body_g:.0}% before): typical of two-colour no-signal calls"),
             ));
+        }
+    }
+    // PhiX spike-in left in the reads.
+    if let Some(pct) = phix_pct(f) {
+        if pct >= 1.0 {
+            out.push(s("--remove-phix", format!("{pct:.1}% of reads are PhiX spike-in")));
         }
     }
     // Quality drop along the read.

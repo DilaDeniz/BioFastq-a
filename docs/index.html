@@ -98,7 +98,7 @@ footer{text-align:center;color:var(--muted);font-size:12px;padding:32px 24px;mar
   <h1>BioFastq-A <span>Quality Analysis</span></h1>
   <div class="badges">
     <span class="badge">WebAssembly</span>
-    <span class="badge" id="ver">v2.4.0</span>
+    <span class="badge" id="ver">v2.5.0</span>
     <a class="badge" href="https://github.com/DilaDeniz/BioFastq-a">GitHub</a>
   </div>
 </header>
@@ -144,12 +144,14 @@ footer{text-align:center;color:var(--muted);font-size:12px;padding:32px 24px;mar
       <div class="opt-row"><div>Minimum length <small>--min-length (empty = 20 when processing)</small></div><input type="number" id="o-minlen" min="0" placeholder="20"></div>
       <div class="opt-row"><div>Max expected errors <small>--max-ee (empty = off)</small></div><input type="number" id="o-maxee" min="0" step="0.5"></div>
       <div class="opt-row"><label><input type="checkbox" id="o-dedup"> Remove duplicates <small>--dedup, keep the first copy of identical reads</small></label></div>
+      <div class="opt-row"><label><input type="checkbox" id="o-phix"> Remove PhiX spike-in <small>--remove-phix, drop reads from the Illumina PhiX control</small></label></div>
       <div class="opt-row"><div>UMI to read name <small>--umi, e.g. read1:8, read1:8:2 (2-base spacer) or index</small></div><input type="text" id="o-umi" placeholder="off" size="10" pattern="(read1|r1):[0-9]+(:[0-9]+)?|index"></div>
       <div class="opt-row"><div>Max reads <small>--max-reads, analyse only the first N (empty = all)</small></div><input type="number" id="o-maxreads" min="1"></div>
       <div class="modules">
         <label><input type="checkbox" id="m-kmer" checked> k-mers</label>
         <label><input type="checkbox" id="m-dup" checked> duplication</label>
         <label><input type="checkbox" id="m-overrep" checked> overrepresented</label>
+        <label><input type="checkbox" id="m-cx" checked> library complexity</label>
         <label><input type="checkbox" id="m-long"> force long-read</label>
       </div>
     </div>
@@ -194,10 +196,11 @@ footer{text-align:center;color:var(--muted);font-size:12px;padding:32px 24px;mar
         <tr><td>All QC modules (quality, GC, N, length, adapters, k-mers, overrepresented, duplication, tiles, EE)</td><td class="yes">✓</td><td class="yes">✓</td><td>Same code, same numbers</td></tr>
         <tr><td>Adapter / poly-G / quality trimming and read filters</td><td class="yes">✓</td><td class="yes">✓</td><td>Trimmed reads downloadable as .gz</td></tr>
         <tr><td>Duplicate removal, UMI extraction (read1 / index)</td><td class="yes">✓</td><td class="yes">✓</td><td>Deterministic: the first copy is kept</td></tr>
+        <tr><td>Library complexity (extrapolated yield, library size, optical duplicates), PhiX screen and removal</td><td class="yes">✓</td><td class="yes">✓</td><td>Per read here; per pair in paired-end mode</td></tr>
         <tr><td>Reports: HTML, JSON, TSV, MultiQC</td><td class="yes">✓</td><td class="yes">✓</td><td>Identical formats</td></tr>
         <tr><td>gzip input</td><td class="yes">✓</td><td class="yes">✓</td><td></td></tr>
         <tr><td>bzip2 / xz / zstd input</td><td class="yes">✓</td><td class="no">—</td><td>Decompress first</td></tr>
-        <tr><td>Paired-end mode (insert size, overlap adapter trimming, base correction, pair dedup, R2 UMIs)</td><td class="yes">✓</td><td class="no">—</td><td>Analyse R1 and R2 separately here</td></tr>
+        <tr><td>Paired-end mode (insert size, overlap adapter trimming, base correction, error profile, pair dedup, R2 UMIs)</td><td class="yes">✓</td><td class="no">—</td><td>Analyse R1 and R2 separately here</td></tr>
         <tr><td>Multi-threading, streaming, files larger than memory</td><td class="yes">✓</td><td class="no">—</td><td>The browser holds the whole file in memory</td></tr>
         <tr><td>Live terminal UI, batch and comparison reports, <code>--fail-on</code></td><td class="yes">✓</td><td class="no">—</td><td></td></tr>
       </tbody>
@@ -206,7 +209,7 @@ footer{text-align:center;color:var(--muted);font-size:12px;padding:32px 24px;mar
 </main>
 
 <footer>
-  BioFastq-A <span id="ver2">v2.4.0</span> WebAssembly build · <a href="https://github.com/DilaDeniz/BioFastq-a">github.com/DilaDeniz/BioFastq-a</a> · MIT License
+  BioFastq-A <span id="ver2">v2.5.0</span> WebAssembly build · <a href="https://github.com/DilaDeniz/BioFastq-a">github.com/DilaDeniz/BioFastq-a</a> · MIT License
 </footer>
 
 <script type="module">
@@ -239,11 +242,13 @@ function readOptions() {
   const ml = int('o-minlen'); if (ml !== null) o.minLength = ml;
   const ee = $('o-maxee').value.trim(); if (ee !== '') o.maxEe = Math.max(0, Number(ee));
   if ($('o-dedup').checked) o.dedup = true;
+  if ($('o-phix').checked) o.removePhix = true;
   const umi = $('o-umi').value.trim(); if (umi) o.umi = umi;
   const mr = int('o-maxreads'); if (mr) o.maxReads = mr;
   if (!$('m-kmer').checked) o.noKmer = true;
   if (!$('m-dup').checked) o.noDup = true;
   if (!$('m-overrep').checked) o.noOverrep = true;
+  if (!$('m-cx').checked) o.noComplexity = true;
   if ($('m-long').checked) o.longRead = true;
   return o;
 }

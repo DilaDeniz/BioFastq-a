@@ -113,7 +113,10 @@ export class Analysis {
      * | `maxEe`, `lowComplexity` | `--max-ee`, `--low-complexity` | number |
      * | `dedup` | `--dedup` (keep the first copy of identical reads) | bool |
      * | `umi`, `umiPrefix` | `--umi` (`"read1:8"`, `"read1:8:2"`, `"index"`), `--umi-prefix` | string |
+     * | `removePhix` | `--remove-phix` (drop PhiX spike-in reads) | bool |
+     * | `opticalDistance` | `--optical-distance` (pixels) | integer |
      * | `noKmer`, `noDup`, `noOverrep`, `noAdapters`, `noTiles` | `--no-kmer`, `--no-duplication`, `--no-overrep`, `--no-adapter`, `--no-per-tile` | bool |
+     * | `noComplexity`, `noPhix` | `--no-complexity`, `--no-phix` | bool |
      * @param {Uint8Array | number[]} data
      * @param {string} filename
      * @param {string} options
@@ -335,7 +338,7 @@ function __wbg_get_imports() {
         __wbg___wbindgen_throw_4c88d8bf264fd984: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
-        __wbg_error_3b7748f0a34d01f7: function(arg0, arg1) {
+        __wbg_error_4fe8a398755bef2a: function(arg0, arg1) {
             console.error(getStringFromWasm0(arg0, arg1));
         },
         __wbg_getDate_a44b5f4a8c42a3c3: function(arg0) {

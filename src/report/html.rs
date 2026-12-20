@@ -8,7 +8,9 @@ use super::assets::{CSS, JS, THEME_BOOT};
 use super::{
     json_value, report_stem, sample_name, status_str, suggest_parameters, summary_json, ReportMeta, DUP_LEVEL_LABELS,
 };
-use crate::types::{format_bases, format_number, FileStats, QcStatus, EE_BIN_LABELS};
+use crate::types::{
+    format_bases, format_number, ComplexityStats, ErrorProfileStats, FileStats, QcStatus, EE_BIN_LABELS,
+};
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -344,6 +346,189 @@ fn filter_spec(f: &FileStats) -> Option<Value> {
     (!rows.is_empty()).then(|| json!({"kind": "hbar", "rows": rows}))
 }
 
+fn complexity_spec(c: &ComplexityStats, unit: &str) -> Value {
+    let lower = unit.to_lowercase();
+    let now = c.reads as f64;
+    let pts = |keep: &dyn Fn(f64) -> bool| -> Vec<[f64; 2]> {
+        c.curve.iter().filter(|p| keep(p.0)).map(|p| [p.0, p.1]).collect()
+    };
+    let observed = pts(&|x| x <= now);
+    let projected = pts(&|x| x >= now);
+    let top = c.curve.last().map(|p| p.1).unwrap_or(now);
+    let mut series = vec![
+        json!({"name": format!("Every {} distinct", lower.trim_end_matches('s')), "color": "--muted", "dash": true, "data": [[0.0, 0.0], [top, top]]}),
+        json!({"name": "Expected (subsampling)", "color": 0, "data": observed}),
+    ];
+    if projected.len() > 1 {
+        series.push(json!({"name": "Projected", "color": 0, "dash": true, "data": projected}));
+    }
+    series.push(json!({"name": "This run", "type": "scatter", "color": 1, "r": 4, "opacity": 1, "data": [[now, c.distinct_estimate as f64]]}));
+    json!({"x": {"label": format!("{unit} sequenced"), "min": 0, "tipLabel": unit}, "y": {"label": format!("Distinct {lower}"), "min": 0}, "series": series})
+}
+
+fn complexity_table(c: &ComplexityStats, unit: &str) -> String {
+    let mut t = String::from("<table class=\"t\"><tbody>");
+    let mut row = |k: &str, v: String| {
+        let _ = write!(t, "<tr><td>{k}</td><td class=\"num\">{v}</td></tr>");
+    };
+    let d = c.distinct_estimate as f64;
+    row(&format!("{unit} analysed"), format_number(c.reads));
+    row(
+        &format!("Distinct {}", unit.to_lowercase()),
+        format!(
+            "{} ({:.1}%){}",
+            format_number(c.distinct_estimate),
+            d / c.reads.max(1) as f64 * 100.0,
+            if c.sampling_rate < 1.0 { " · estimated" } else { "" }
+        ),
+    );
+    if let Some(x) = c.library_size {
+        row("Library size (Lander–Waterman)", format!("{} molecules", format_number(x as u64)));
+    }
+    for &(m, v) in &c.projections {
+        row(
+            &format!("Distinct at {m}× the depth"),
+            format!("{} (+{:.0}%)", format_number(v as u64), (v / d.max(1.0) - 1.0) * 100.0),
+        );
+    }
+    if let Some(m) = c.marginal_distinct_pct() {
+        row("New reads that would be distinct", format!("{m:.1}%"));
+    }
+    match &c.optical {
+        Some(o) => row(
+            "Optical duplicates",
+            format!(
+                "{:.1}% of duplicates ({} of {}, ≤ {} px)",
+                o.optical_pct,
+                format_number(o.optical_duplicates),
+                format_number(o.duplicates_examined),
+                o.distance
+            ),
+        ),
+        None => row("Optical duplicates", "— (no duplicate with tile coordinates)".into()),
+    }
+    let _ = write!(
+        t,
+        "</tbody></table><p class=\"note\">Projection: {}. Keys are the first 50 bp{}{}.</p>",
+        if c.method.starts_with("rational") {
+            "Good–Toulmin estimator made convergent by a rational-function approximation (as in preseq)"
+        } else {
+            "Lander–Waterman model (no stable rational-function approximation)"
+        },
+        if unit == "Pairs" { " of both mates" } else { "" },
+        if c.sampling_rate < 1.0 {
+            format!("; counts from a {:.2}% hash sample of distinct keys", c.sampling_rate * 100.0)
+        } else {
+            String::new()
+        }
+    );
+    let beyond = c.library_size.zip(c.projections.last()).is_some_and(|(x, &(_, v))| v > x);
+    if beyond {
+        t.truncate(t.len() - "</p>".len());
+        t += " The projection exceeds the Lander–Waterman library size: that model assumes every molecule is equally \
+              likely to be sequenced, so with uneven coverage it is a lower bound.</p>";
+    }
+    t
+}
+
+fn complexity_block(c: &ComplexityStats, unit: &str, p: &str, ch: &mut Charts) -> String {
+    let id = ch.add(&format!("{p}-cx"), complexity_spec(c, unit));
+    format!(
+        "<div class=\"grid2\" id=\"{p}-library-complexity\">{}<div class=\"chart-box\"><div class=\"chart-head\"><h3>Library complexity</h3></div>{}</div></div>\n",
+        chart_box(&id, "Yield of deeper sequencing", &format!("Distinct {} expected at other sequencing depths: below the current depth by exact subsampling, above it extrapolated from how often sequences were seen once, twice, …", unit.to_lowercase())),
+        complexity_table(c, unit)
+    )
+}
+
+fn calibration_spec(e: &ErrorProfileStats) -> Value {
+    let maxq = e.calibration.iter().flatten().map(|c| c.0 as f64).fold(41.0, f64::max);
+    let mut series = vec![
+        json!({"name": "Reported = empirical", "color": "--muted", "dash": true, "data": [[0.0, 0.0], [maxq, maxq]]}),
+    ];
+    for (m, name) in [(0, "R1"), (1, "R2")] {
+        let data: Vec<[f64; 2]> = e.calibration[m].iter().map(|c| [c.0 as f64, r2(c.1)]).collect();
+        series.push(json!({"name": name, "color": m, "data": data}));
+    }
+    json!({"x": {"label": "Reported Phred", "min": 0, "tipLabel": "Reported Q"}, "y": {"label": "Empirical Phred", "min": 0}, "tipDigits": 1, "series": series})
+}
+
+fn cycle_error_spec(e: &ErrorProfileStats) -> Value {
+    let series: Vec<Value> = [(0, "R1"), (1, "R2")]
+        .iter()
+        .map(|&(m, name)| {
+            let data: Vec<[f64; 2]> = e.cycle_error_pct[m]
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.is_finite())
+                .map(|(i, &v)| [(i + 1) as f64, (v * 1000.0).round() / 1000.0])
+                .collect();
+            json!({"name": name, "color": m, "data": data})
+        })
+        .collect();
+    json!({"x": {"label": "Cycle", "tipLabel": "Cycle"}, "y": {"label": "Error rate (%)", "min": 0, "unit": "%"}, "tipDigits": 3, "series": series})
+}
+
+fn substitution_table(e: &ErrorProfileStats) -> String {
+    const B: [char; 4] = ['A', 'C', 'G', 'T'];
+    let totals: Vec<u64> = (0..2).map(|m| e.substitutions[m].iter().flatten().sum::<u64>().max(1)).collect();
+    let mut s = String::from("<table class=\"t\"><thead><tr><th>True → called</th><th class=\"num\">R1</th><th class=\"num\">R2</th></tr></thead><tbody>");
+    for (t, bt) in B.iter().enumerate() {
+        for (c, bc) in B.iter().enumerate() {
+            if t == c {
+                continue;
+            }
+            let _ = write!(
+                s,
+                "<tr><td class=\"mono\">{} → {}</td><td class=\"num\">{:.1}%</td><td class=\"num\">{:.1}%</td></tr>",
+                bt,
+                bc,
+                e.substitutions[0][t][c] as f64 / totals[0] as f64 * 100.0,
+                e.substitutions[1][t][c] as f64 / totals[1] as f64 * 100.0
+            );
+        }
+    }
+    s += "</tbody></table>";
+    s
+}
+
+fn error_profile_block(e: &ErrorProfileStats, p: &str, ch: &mut Charts) -> String {
+    let mut s = format!("<div class=\"grid2\" id=\"{p}-error-profile\">");
+    let id = ch.add(&format!("{p}-calib"), calibration_spec(e));
+    s += &chart_box(
+        &id,
+        "Quality-score calibration (R1/R2 overlap)",
+        &format!(
+            "Empirical error rate of each reported quality value, measured without a reference: where the mates overlap they read each base twice. \
+             Calls are compared with reference-quality mates (Q{}, {:.3}% errors, from pairs of Q{} calls). Points below the diagonal are over-confident.",
+            e.reference_quality, e.reference_error_pct, e.reference_quality
+        ),
+    );
+    let id = ch.add(&format!("{p}-cycerr"), cycle_error_spec(e));
+    s += &chart_box(
+        &id,
+        "Error rate by cycle (R1/R2 overlap)",
+        "Only cycles covered by overlaps with enough reference-quality mates are shown.",
+    );
+    s += "</div>\n<div class=\"grid2\">";
+    let mut t = String::from("<table class=\"t\"><tbody>");
+    let mut row = |k: &str, v: String| {
+        let _ = write!(t, "<tr><td>{k}</td><td class=\"num\">{v}</td></tr>");
+    };
+    row("Overlapping pairs analysed", format_number(e.pairs));
+    row("Overlapping bases compared", format_number(e.overlap_bases));
+    row("Mate disagreements", format!("{} ({:.3}%)", format_number(e.mismatches), e.mismatch_pct));
+    row("Estimated error rate R1 / R2", format!("{:.3}% / {:.3}%", e.error_pct[0], e.error_pct[1]));
+    t += "</tbody></table>";
+    let _ = write!(s, "<div class=\"chart-box\"><div class=\"chart-head\"><h3>Sequencing errors</h3></div>{t}</div>");
+    let _ = write!(
+        s,
+        "<div class=\"chart-box\"><div class=\"chart-head\"><h3>Substitution spectrum</h3></div>{}<p class=\"note\">Share of errors by type; the true base is the reference-quality mate's call.</p></div>",
+        substitution_table(e)
+    );
+    s += "</div>\n";
+    s
+}
+
 // ---------------------------------------------------------------------------
 // Sections
 // ---------------------------------------------------------------------------
@@ -419,6 +604,15 @@ fn cards(f: &FileStats) -> String {
             &format!("{:.2}%", f.filtered_pct()),
             &format_number(f.reads_filtered),
             if f.filtered_pct() > 20.0 { "warn" } else { "" },
+        );
+    }
+    if let Some(n) = f.phix_reads.filter(|&n| n > 0) {
+        let pct = n as f64 / f.input_reads().max(1) as f64 * 100.0;
+        s += &card(
+            "PhiX",
+            &format!("{pct:.2}%"),
+            &format!("{} spike-in reads", format_number(n)),
+            if pct > 5.0 { "warn" } else { "" },
         );
     }
     if f.malformed_records > 0 {
@@ -520,6 +714,12 @@ fn header_box(f: &FileStats) -> String {
         rows.push((
             "Distinct quality values".into(),
             format!("{dq}{}", if dq <= 8 { " (binned qualities)" } else { "" }),
+        ));
+    }
+    if let Some(n) = f.phix_reads {
+        rows.push((
+            "PhiX spike-in".into(),
+            format!("{} ({:.2}%)", format_number(n), n as f64 / f.input_reads().max(1) as f64 * 100.0),
         ));
     }
     if h.chastity_failed > 0 {
@@ -681,6 +881,12 @@ fn file_section(f: &FileStats, idx: usize, ch: &mut Charts) -> String {
             s += &chart_box(&id, "Insert size distribution", "");
         }
         s += "</div>\n";
+        if let Some(c) = &pair.complexity {
+            s += &complexity_block(c, "Pairs", &p, ch);
+        }
+        if let Some(e) = &pair.error_profile {
+            s += &error_profile_block(e, &p, ch);
+        }
     }
 
     // Quality
@@ -750,7 +956,11 @@ fn file_section(f: &FileStats, idx: usize, ch: &mut Charts) -> String {
         "<div class=\"chart-box\" id=\"{p}-overrepresented-seqs\"><div class=\"chart-head\"><h3>Overrepresented sequences</h3></div>{}</div>",
         overrep_table(f)
     );
-    s += "</div>\n<div class=\"grid2\">";
+    s += "</div>\n";
+    if let Some(c) = &f.complexity {
+        s += &complexity_block(c, "Reads", &p, ch);
+    }
+    s += "<div class=\"grid2\">";
     if f.kmer_counts.is_empty() {
         s += &empty_box("Enriched k-mers", "k-mer analysis was disabled.");
     } else if let Some(spec) = kmer_spec(f) {

@@ -659,3 +659,179 @@ fn umi_from_the_index_separates_duplicates() {
     assert_eq!(names, ["x0:UMI_AAAA 1:N:0:AAAA", "x1:UMI_CCCC 1:N:0:CCCC"]);
     assert_eq!(s.max_length, 70, "index UMIs leave the read untouched");
 }
+
+/// Synthetic paired library for the complexity / error-profile / PhiX tests:
+/// 6,000 pairs from 2,000 fragments (three copies each) (150 bp inserts, 100 bp reads, so the
+/// mates overlap on R1 cycles 50–99), ENA-style names, every 4th duplicate
+/// copy placed 20 px from the fragment's first copy (an optical duplicate),
+/// 120 PhiX pairs, and R1 overlap bases alternating Q20 (5% errors) / Q40;
+/// R2 is Q40 and error-free. Returns (R1 text, R2 text, optical copies, PhiX pairs).
+fn synthetic_library() -> (String, String, u64, u64) {
+    let mut x = 0x9E37_79B9u64;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let phix = biofastq_a::core::phix::PHIX174;
+    let (mut r1, mut r2) = (String::new(), String::new());
+    let mut first_pos: std::collections::HashMap<u64, (u64, u64, u64)> = Default::default();
+    let (mut optical, mut phix_pairs, mut copies) = (0u64, 0u64, 0u64);
+    for i in 0..6000u64 {
+        let (frag, coord) = if i % 50 == 7 {
+            phix_pairs += 1;
+            let p = (rnd() % 5000) as usize;
+            (phix[p..p + 150].to_string(), (1 + rnd() % 60, rnd() % 20_000, rnd() % 20_000))
+        } else {
+            // Each fragment appears three times (all copies' coordinates are kept).
+            let f = (i * 7919) % 2000;
+            let fresh = (1101 + rnd() % 60, rnd() % 20_000, rnd() % 20_000);
+            let coord = match first_pos.get(&f) {
+                None => {
+                    first_pos.insert(f, fresh);
+                    fresh
+                }
+                Some(&(t, cx, cy)) => {
+                    copies += 1;
+                    if copies % 4 == 0 {
+                        optical += 1;
+                        (t, cx + 20, cy + 20)
+                    } else {
+                        fresh
+                    }
+                }
+            };
+            (dna(10_000 + f, 150), coord)
+        };
+        let mut a: Vec<u8> = frag.as_bytes()[..100].to_vec();
+        let b = revcomp(&frag[50..]);
+        let mut qa = vec![b'I'; 100];
+        for (k, q) in qa.iter_mut().enumerate().skip(50) {
+            if k % 2 == 0 {
+                *q = b'5'; // Q20
+                if rnd() % 100 < 5 {
+                    a[k] = if a[k] == b'A' { b'C' } else { b'A' };
+                }
+            }
+        }
+        let (tile, cx, cy) = coord;
+        let name = format!("ERR1.{i} HSQ1:7:FC:1:{tile}:{cx}:{cy}");
+        r1.push_str(&format!("@{name}/1\n{}\n+\n{}\n", String::from_utf8(a).unwrap(), String::from_utf8(qa).unwrap()));
+        r2.push_str(&format!("@{name}/2\n{b}\n+\n{}\n", "I".repeat(100)));
+    }
+    (r1, r2, optical, phix_pairs)
+}
+
+#[test]
+fn paired_complexity_error_profile_and_phix() {
+    let d = tmp();
+    let (t1, t2, optical, phix_pairs) = synthetic_library();
+    let p1 = write(d.path(), "lib_R1.fq", &t1);
+    let p2 = write(d.path(), "lib_R2.fq", &t2);
+    let (p1, p2) = (p1.to_str().unwrap(), p2.to_str().unwrap());
+    let run = |n: usize, cfg: &ProcessConfig| {
+        rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| analyze_pair(p1, p2, cfg).unwrap())
+    };
+    let (a, b) = run(4, &ProcessConfig::default());
+    let pair = a.pair.as_ref().unwrap();
+
+    // Library complexity: exact while fewer than 2^20 keys are held.
+    let c = pair.complexity.as_ref().unwrap();
+    let firsts = |t: &str| -> Vec<String> { fastq_records(t).into_iter().map(|r| r.1[..50].to_string()).collect() };
+    let truth: std::collections::HashSet<(String, String)> = firsts(&t1).into_iter().zip(firsts(&t2)).collect();
+    assert_eq!(c.reads, 6000);
+    assert_eq!(c.sampling_rate, 1.0);
+    assert_eq!(c.distinct_estimate, truth.len() as u64);
+    let o = c.optical.as_ref().unwrap();
+    assert_eq!(o.distance, 100, "HiSeq 2000 (unpatterned) distance");
+    assert_eq!(o.optical_duplicates, optical);
+    assert_eq!(o.duplicates_examined, 6000 - truth.len() as u64);
+    // More sequencing would find more molecules, but fewer than one per read.
+    let at2 = c.projected(2.0).unwrap();
+    assert!(at2 > c.distinct_estimate as f64 && at2 < c.distinct_estimate as f64 + 6000.0, "{at2}");
+    assert!(c.library_size.unwrap() >= c.distinct_estimate as f64);
+    assert!(a.complexity.is_none() && b.complexity.is_none(), "paired runs report complexity per pair");
+
+    // Error profile: Q40 calls are exact (reference bin), R1 Q20 calls are wrong 5% of the time.
+    let e = pair.error_profile.as_ref().unwrap();
+    assert_eq!(e.reference_quality, 40);
+    let q20 = e.calibration[0].iter().find(|c| c.0 == 20).unwrap();
+    assert!((q20.1 - 13.0).abs() < 1.0, "empirical Phred of R1 Q20 calls: {}", q20.1);
+    assert!(e.error_pct[1] < 0.05, "R2 is error-free: {}", e.error_pct[1]);
+    let subs: u64 = e.substitutions[0].iter().flatten().sum();
+    assert!(subs > 0);
+
+    // PhiX: counted in QC, removed with --remove-phix.
+    assert_eq!(a.phix_reads, Some(phix_pairs));
+    assert_eq!(b.phix_reads, Some(phix_pairs));
+    let cfg = with_outputs(d.path(), ProcessConfig { remove_phix: true, ..Default::default() });
+    let (fa, fb) = run(2, &cfg);
+    assert_eq!(fa.filter.phix, phix_pairs);
+    assert_eq!(fb.filter.phix, phix_pairs);
+    assert_eq!(fa.read_count, 6000 - phix_pairs);
+    assert_eq!(fa.pair.as_ref().unwrap().pairs_passed, 6000 - phix_pairs);
+
+    // ENA / SRA names carry the Illumina name after the accession.
+    assert_eq!(a.header.platform, "Illumina (SRA / ENA archive)");
+    assert_eq!(a.header.instrument.as_deref(), Some("HSQ1"));
+    assert!(a.per_tile_quality.len() > 50);
+
+    // Summary table: the pair's complexity on both rows, each mate's own error rate.
+    let tsv = biofastq_a::report::render_tsv(&[&a, &b]);
+    let rows: Vec<Vec<&str>> = tsv.lines().map(|l| l.split('\t').collect()).collect();
+    let col = |name: &str| rows[0].iter().position(|h| *h == name).unwrap();
+    for r in &rows[1..] {
+        assert_eq!(r[col("phix_percent")], "2.000");
+        assert_eq!(r[col("distinct_percent")], format!("{:.2}", truth.len() as f64 / 60.0));
+        assert_ne!(r[col("library_size")], "NA");
+    }
+    assert!(rows[1][col("overlap_error_percent")].parse::<f64>().unwrap() > 0.5);
+    assert!(rows[2][col("overlap_error_percent")].parse::<f64>().unwrap() < 0.05);
+
+    // Identical results with one thread.
+    let (a1, b1) = run(1, &ProcessConfig::default());
+    let json = |v: &dyn erased::Ser| v.to_json();
+    assert_eq!(json(&a1.pair.as_ref().unwrap().complexity), json(&pair.complexity));
+    assert_eq!(json(&a1.pair.as_ref().unwrap().error_profile), json(&pair.error_profile));
+    assert_eq!((a1.phix_reads, b1.phix_reads), (a.phix_reads, b.phix_reads));
+    assert_core_eq(&a1, &a);
+    assert_core_eq(&b1, &b);
+}
+
+/// JSON comparison helper (NaN-safe: compares the serialised text).
+mod erased {
+    pub trait Ser {
+        fn to_json(&self) -> String;
+    }
+    impl<T: serde::Serialize> Ser for T {
+        fn to_json(&self) -> String {
+            serde_json::to_string(self).unwrap()
+        }
+    }
+}
+
+#[test]
+fn single_end_complexity_and_umi_keep_tile_statistics() {
+    let d = tmp();
+    let mut t = String::new();
+    let dup = dna(99, 60);
+    for i in 0..1000u64 {
+        let s = if i % 4 == 0 { dup.clone() } else { dna(1000 + i, 60) };
+        t.push_str(&format!("@M001:1:FC:1:{}:{}:{} 1:N:0:ACGT\n{s}\n+\n{}\n", 1101 + i % 3, i, i, "I".repeat(60)));
+    }
+    let p = write(d.path(), "se.fq", &t);
+    let s = analyze_file(p.to_str().unwrap(), &ProcessConfig::default()).unwrap();
+    let c = s.complexity.as_ref().unwrap();
+    assert_eq!(c.distinct_estimate, s.distinct_fingerprints);
+    assert_eq!(c.count_histogram[0], (1, 750), "750 sequences seen once (one seen 250 times)");
+    assert_eq!(c.reads, 1000);
+    // A UMI appended to the name adds a field; tile statistics still come from the raw name.
+    let cfg = with_outputs(
+        d.path(),
+        ProcessConfig { umi: Some(biofastq_a::types::UmiConfig::parse("read1:6").unwrap()), ..Default::default() },
+    );
+    let u = analyze_file(p.to_str().unwrap(), &cfg).unwrap();
+    assert_eq!(u.per_tile_quality.len(), 3);
+    assert_eq!(u.trim.umi_extracted, 1000);
+}

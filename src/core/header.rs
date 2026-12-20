@@ -13,6 +13,9 @@ pub struct IlluminaFields<'a> {
     pub filtered: Option<bool>,
     /// Index / barcode sequence from the comment (`1:N:0:ACGTACGT+TTGCAAGC`).
     pub index: Option<&'a [u8]>,
+    /// Cluster position on the tile (`x`, `y` fields of the name).
+    pub x: u32,
+    pub y: u32,
 }
 
 #[inline]
@@ -65,37 +68,74 @@ pub fn split_name(id: &[u8]) -> (&[u8], &[u8]) {
 }
 
 /// Parse Illumina CASAVA 1.8+ (`inst:run:flowcell:lane:tile:x:y [read:filt:ctrl:index]`)
-/// and pre-1.8 (`inst:lane:tile:x:y#index/read`) read names.
+/// and pre-1.8 (`inst:lane:tile:x:y#index/read`) read names, including names
+/// rewritten by the SRA / ENA (`ERR194147.1 HSQ1004:134:C0D8DACXX:1:1104:3874:86238/1`),
+/// where the original Illumina name follows the accession.
 pub fn parse_illumina(id: &[u8]) -> Option<IlluminaFields<'_>> {
     let (name, comment) = split_name(id);
-    let mut fields: [&[u8]; 8] = [&[]; 8];
-    let mut n = 0;
-    for f in name.split(|&b| b == b':') {
-        if n == 8 {
-            return None;
-        }
-        fields[n] = f;
-        n += 1;
+    if let Some(f) = parse_illumina_name(name, comment) {
+        return Some(f);
     }
-    let (lane, tile, mut index) = match n {
-        7 => (parse_u32(fields[3])?, parse_u32(fields[4])?, None),
-        5 => {
+    if comment.is_empty() {
+        return None;
+    }
+    let (inner, rest) = split_name(comment);
+    parse_illumina_name(strip_mate(inner), rest)
+}
+
+/// `name` without a trailing `/1` or `/2`.
+#[inline]
+fn strip_mate(name: &[u8]) -> &[u8] {
+    match name {
+        [rest @ .., b'/', b'1' | b'2'] => rest,
+        _ => name,
+    }
+}
+
+fn parse_illumina_name<'a>(name: &'a [u8], comment: &'a [u8]) -> Option<IlluminaFields<'a>> {
+    // One pass: field boundaries (at most 7 fields → 6 colons).
+    let mut cols = [0usize; 6];
+    let mut n = 0;
+    for (i, &b) in name.iter().enumerate() {
+        if b == b':' {
+            if n == cols.len() {
+                return None;
+            }
+            cols[n] = i;
+            n += 1;
+        }
+    }
+    let field = |k: usize| -> &'a [u8] {
+        let s = if k == 0 { 0 } else { cols[k - 1] + 1 };
+        let e = if k < n { cols[k] } else { name.len() };
+        &name[s..e]
+    };
+    let (lane, tile, x, y, mut index) = match n {
+        6 => (parse_u32(field(3))?, parse_u32(field(4))?, parse_u32(field(5))?, parse_u32(strip_mate(field(6)))?, None),
+        4 => {
             // Old style: y may carry "#index/1".
-            let y = fields[4];
+            let y = field(4);
+            let digits = y.iter().position(|&b| b == b'#' || b == b'/').unwrap_or(y.len());
             let idx = y.iter().position(|&b| b == b'#').map(|p| {
                 let rest = &y[p + 1..];
                 let end = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
                 &rest[..end]
             });
-            (parse_u32(fields[1])?, parse_u32(fields[2])?, idx.filter(|s| !s.is_empty() && *s != b"0"))
+            (
+                parse_u32(field(1))?,
+                parse_u32(field(2))?,
+                parse_u32(field(3))?,
+                parse_u32(&y[..digits])?,
+                idx.filter(|s| !s.is_empty() && *s != b"0"),
+            )
         }
         _ => return None,
     };
-    let (filtered, ix) = casava_comment(comment);
+    let (filtered, ix) = if comment.is_empty() { (None, None) } else { casava_comment(comment) };
     if ix.is_some() {
         index = ix;
     }
-    Some(IlluminaFields { lane, tile, filtered, index })
+    Some(IlluminaFields { lane, tile, filtered, index, x, y })
 }
 
 /// Chastity flag and index of a CASAVA 1.8 comment (`1:N:0:ACGTACGT+TTGCAAGC`).
@@ -197,6 +237,10 @@ pub fn detect_platform(id: &[u8]) -> &'static str {
         return "MGI / DNBSEQ";
     }
     if name.starts_with(b"SRR") || name.starts_with(b"ERR") || name.starts_with(b"DRR") {
+        let inner = strip_mate(split_name(comment).0);
+        if inner.iter().filter(|&&b| b == b':').count() == 6 && parse_illumina(id).is_some() {
+            return "Illumina (SRA / ENA archive)";
+        }
         return "SRA archive (platform unknown)";
     }
     let colons = name.iter().filter(|&&b| b == b':').count();
@@ -225,7 +269,8 @@ fn is_mgi_name(name: &[u8]) -> bool {
 
 /// (instrument, run id, flowcell) from a CASAVA 1.8+ name.
 pub fn illumina_run_info(id: &[u8]) -> Option<(String, String, String)> {
-    let (name, _) = split_name(id);
+    let (name, comment) = split_name(id);
+    let name = if name.contains(&b':') { name } else { strip_mate(split_name(comment).0) };
     let f: Vec<&[u8]> = name.split(|&b| b == b':').collect();
     if f.len() != 7 {
         return None;
@@ -254,8 +299,21 @@ mod tests {
         assert_eq!((f.lane, f.tile), (2, 1101));
         assert_eq!(f.filtered, Some(true));
         assert_eq!(f.index.unwrap(), b"ACGTACGT+TTGCAAGC");
+        assert_eq!((f.x, f.y), (1000, 2000));
         assert!(parse_illumina(b"SIM:1:FC:1:1:32:100").is_some());
         assert!(parse_illumina(b"read1").is_none());
+        assert!(parse_illumina(b"read1 1:N:0:ACGT").is_none());
+    }
+
+    #[test]
+    fn sra_archive_names() {
+        let id = b"ERR194147.1 HSQ1004:134:C0D8DACXX:1:1104:3874:86238/1";
+        let f = parse_illumina(id).unwrap();
+        assert_eq!((f.lane, f.tile, f.x, f.y), (1, 1104, 3874, 86238));
+        assert_eq!(detect_platform(id), "Illumina (SRA / ENA archive)");
+        let (inst, run, fc) = illumina_run_info(id).unwrap();
+        assert_eq!((inst.as_str(), run.as_str(), fc.as_str()), ("HSQ1004", "134", "C0D8DACXX"));
+        assert!(parse_illumina(b"SRR123.1 1 length=150").is_none());
     }
 
     #[test]
@@ -282,7 +340,7 @@ mod tests {
     #[test]
     fn old_illumina() {
         let f = parse_illumina(b"HWUSI-EAS100R:6:73:941:1973#ATCACG/1").unwrap();
-        assert_eq!((f.lane, f.tile), (6, 73));
+        assert_eq!((f.lane, f.tile, f.x, f.y), (6, 73, 941, 1973));
         assert_eq!(f.index.unwrap(), b"ATCACG");
     }
 

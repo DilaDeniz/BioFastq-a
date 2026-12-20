@@ -107,7 +107,19 @@ pub struct Cli {
     /// Skip adapter detection.
     #[arg(long, help_heading = "QC modules")]
     pub no_adapter: bool,
-    /// Quick mode: --no-kmer --no-duplication --no-per-tile --no-overrep.
+    /// Skip library complexity (yield curve, library size, optical duplicates).
+    #[arg(long, help_heading = "QC modules")]
+    pub no_complexity: bool,
+    /// Skip the PhiX spike-in screen.
+    #[arg(long, help_heading = "QC modules")]
+    pub no_phix: bool,
+    /// Paired-end: skip the error profile measured from the R1/R2 overlap.
+    #[arg(long, help_heading = "QC modules")]
+    pub no_error_profile: bool,
+    /// Pixel distance for optical duplicates (default: 2500 on patterned flow cells, else 100).
+    #[arg(long, value_name = "PX", help_heading = "QC modules")]
+    pub optical_distance: Option<u32>,
+    /// Quick mode: skip k-mers, duplication, per-tile, overrepresented sequences, complexity, PhiX and error profile.
     #[arg(long, help_heading = "QC modules")]
     pub fast: bool,
 
@@ -198,6 +210,9 @@ pub struct Cli {
     /// Remove exact duplicates: keep the first copy of each read (pair) and drop later identical ones.
     #[arg(long, help_heading = "Filtering")]
     pub dedup: bool,
+    /// Discard reads (pairs) from the PhiX spike-in.
+    #[arg(long, help_heading = "Filtering")]
+    pub remove_phix: bool,
 
     // ----- Performance / misc ---------------------------------------------
     /// Worker threads (default: all cores).
@@ -235,6 +250,9 @@ impl Cli {
             per_tile_quality: !(self.no_per_tile || self.fast),
             overrep_sequences: !(self.no_overrep || self.fast),
             adapter_detection: !self.no_adapter,
+            complexity: !(self.no_complexity || self.fast),
+            phix_screen: !(self.no_phix || self.fast) || self.remove_phix,
+            error_profile: !(self.no_error_profile || self.fast),
             html_report: !self.no_html,
             json_report: !self.no_json,
         }
@@ -275,7 +293,12 @@ impl Cli {
         let w = |on: bool| if on { self.window_size } else { 0 };
         Ok(ProcessConfig {
             // Read-modifying options write processed reads like --trim does.
-            trim_output: self.trim || self.out1.is_some() || self.dedup || self.correction || umi.is_some(),
+            trim_output: self.trim
+                || self.out1.is_some()
+                || self.dedup
+                || self.correction
+                || self.remove_phix
+                || umi.is_some(),
             trim_adapters: self.trim,
             out1: self.out1.clone(),
             out2: self.out2.clone(),
@@ -317,6 +340,8 @@ impl Cli {
             correction: self.correction,
             dedup: self.dedup,
             umi,
+            remove_phix: self.remove_phix,
+            optical_distance: self.optical_distance,
         })
     }
 }

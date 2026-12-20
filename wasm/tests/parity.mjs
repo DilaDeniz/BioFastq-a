@@ -26,6 +26,8 @@ const CASES = [
   { maxReads: 250, phred: 33 },
   { dedup: true, noAdapters: true, noTiles: true },
   { umi: 'read1:6:1', umiPrefix: 'RX', dedup: true, qualityTrim: 20, noDup: true },
+  { removePhix: true, opticalDistance: 50 },
+  { noComplexity: true, noPhix: true },
 ];
 
 // Split a POSIX-shell command line as produced by the browser build

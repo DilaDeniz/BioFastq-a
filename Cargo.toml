@@ -1,6 +1,6 @@
 [package]
 name = "biofastq-a"
-version = "2.4.0"
+version = "2.5.0"
 edition = "2021"
 rust-version = "1.88"
 description = "BioFastq-A - High-performance FASTQ/FASTA quality control, trimming and reporting"

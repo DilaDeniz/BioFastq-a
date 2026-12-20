@@ -9,7 +9,7 @@
 [![CI](https://github.com/DilaDeniz/BioFastq-a/actions/workflows/ci.yml/badge.svg)](https://github.com/DilaDeniz/BioFastq-a/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
-[![Version](https://img.shields.io/badge/version-2.4.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.5.0-blue.svg)](CHANGELOG.md)
 [![Bioconda](https://img.shields.io/conda/dn/bioconda/biofastq-a.svg?label=Bioconda)](https://anaconda.org/bioconda/biofastq-a)
 
 One self-contained binary · no Java, no Python · also runs [in the browser](https://diladeniz.github.io/BioFastq-a/)
@@ -21,6 +21,10 @@ One self-contained binary · no Java, no Python · also runs [in the browser](ht
 BioFastq-A reads FASTQ or FASTA (plain, gzip/BGZF, bzip2, xz, zstd or stdin) and in a single pass:
 
 - computes the FastQC module set with pass/warn/fail calls, plus N50/N90, expected errors, k-mer enrichment, Illumina tile/lane/barcode statistics, paired-end insert sizes and ONT run statistics;
+- measures what other QC tools leave to separate programs: **library complexity** (how many new molecules deeper
+  sequencing would yield, preseq-style, plus the library size and optical duplicates), the **true sequencing error
+  rate and quality-score calibration** without a reference genome (from where R1 and R2 overlap), and **PhiX
+  spike-in** content;
 - optionally trims and filters the reads (adapters, paired-end overlap, poly-G/X, sliding-window and per-base quality, hard trims, length, N, mean quality, expected errors, complexity), corrects bases in the R1/R2 overlap, removes duplicates and moves UMIs into read names, reporting statistics both before and after;
 - writes a self-contained interactive HTML report, JSON (schema v2), a TSV summary and MultiQC custom content, and suggests trimming options from what it found;
 - shows a live terminal dashboard, or a progress line in scripts.
@@ -44,28 +48,21 @@ Produced with [`benchmark.sh`](benchmark.sh).
 | **biofastq-a `--trim --cut-right --poly-g`** | **2.13 s** | **234 MB** |
 | fastp 0.23.4 (default trimming, gzip output) | 6.68 s | 1,829 MB |
 
-Real paired-end data: the first 2,000,000 read pairs of NA12878 (ERR194147, HiSeq 2000, 2 × 101 bp, 293 MB gzipped),
-same machine (`./benchmark.sh` with `READS=2000000`):
+Real paired-end data: the first 20,000,000 read pairs of NA12878 (ERR194147, HiSeq 2000, 2 × 101 bp, 2.9 GB gzipped),
+same machine, one run each:
 
-| Command | Wall time | Peak memory |
-|---|---:|---:|
-| **biofastq-a `--in2`** (QC, insert sizes) | **2.27 s** | **461 MB** |
-| fastp 0.23.4 `-A -G -Q -L` | 7.00 s | 1,985 MB |
-| **biofastq-a `--in2 --trim`** (adapters + overlap trimming) | **5.25 s** | **557 MB** |
-| fastp 0.23.4 (default trimming, `--detect_adapter_for_pe`) | 11.20 s | 2,065 MB |
-| **biofastq-a `--in2 --trim --correction --dedup`** | **5.20 s** | **542 MB** |
-| fastp 0.23.4 `--correction --dedup` | 9.74 s | 5,081 MB |
-
-Both tools write gzip level 4 with libdeflate, so the trimmed outputs are the same size (within 0.5 %).
-
-Version 2.4.0 against 2.3.1 on the same machine and data (runs interleaved):
-
-| Mode | v2.3.1 | v2.4.0 | Speed-up |
+| Command | Wall time | CPU time | Peak memory |
 |---|---:|---:|---:|
-| Plain FASTQ, QC | 1.29 s | 0.48 s | 2.7× |
-| gzip FASTQ, QC | 2.67 s | 0.99 s | 2.7× |
-| `--trim` | 11.96 s | 2.36 s | 5.1× |
-| `--fast` (plain) | 1.12 s | 0.24 s | 4.7× |
+| **biofastq-a `--in2`** (QC + insert sizes, library complexity, error profile, PhiX) | **22.9 s** | **84 s** | **609 MB** |
+| fastp 0.23.4 `-A -G -Q -L` | 66.4 s | 243 s | 2,205 MB |
+| **biofastq-a `--in2 --trim`** (adapters + overlap trimming) | **58.8 s** | **213 s** | **673 MB** |
+| fastp 0.23.4 (default trimming, `--detect_adapter_for_pe`) | 83.4 s | 317 s | 2,576 MB |
+| **biofastq-a `--in2 --trim --correction --dedup`** | **55.4 s** | **197 s** | **1,081 MB** |
+| fastp 0.23.4 `--correction --dedup` | 90.4 s | 340 s | 5,540 MB |
+
+Both tools write gzip level 4 with libdeflate, so the trimmed outputs are the same size (2.5 GB). The new analyses of
+2.5.0 cost about 2 % at this size: v2.4.0, without them, takes 22.4 s for the same QC run, and `--fast` (which skips
+them along with k-mers, duplication, tiles and overrepresented sequences) 21.3 s.
 
 Reproduce with `./benchmark.sh your.fastq.gz` (single-end), `./benchmark.sh R1.fq.gz R2.fq.gz` (paired-end), or
 `./benchmark.sh` with no arguments to stream a subsample of NA12878 (ERR194147) from ENA. fastp and FastQC are
@@ -194,7 +191,14 @@ contents, not the extension.
 | `--no-per-tile` | Illumina header parsing: tiles, lanes, barcodes, chastity filter |
 | `--no-overrep` | overrepresented sequences |
 | `--no-adapter` | adapter detection |
+| `--no-complexity` | library complexity, extrapolation and optical duplicates |
+| `--no-error-profile` | paired-end overlap error profile and quality calibration |
+| `--no-phix` | PhiX spike-in screen |
 | `--fast` | all of the above except adapters |
+
+`--optical-distance PX` sets the largest distance (in pixels, same tile) at which two duplicates count as optical
+(default 2500 for patterned flow cells — NovaSeq 6000 and X, HiSeq X/3000/4000, NextSeq 1000/2000 — and 100 otherwise, chosen
+from the instrument in the read names).
 
 ### Trimming and filtering
 
@@ -215,6 +219,7 @@ contents, not the extension.
 | `--correction` | Paired-end: where R1 and R2 disagree inside their overlap and one call is Q≥30 while the other is Q≤15, replace the weak call with the confident one. |
 | `--umi LOC:LEN[:SKIP]` | Move a UMI into the read name (`name:UMI_ACGTACGT`): `read1:8` / `read2:8` take the first 8 bases of R1 / R2 and remove them (plus `SKIP` spacer bases); `index` uses the index of the Illumina header. In paired-end mode both mates get the UMI. |
 | `--umi-prefix TEXT` | Text before the UMI in the name (default `UMI`; empty for `name:ACGT`). |
+| `--remove-phix` | Drop reads (pairs) from the PhiX control spike-in. |
 | `--dedup` | Remove exact duplicates: the first read (pair) with a given sequence is kept, later identical ones are dropped. With `--umi index` the UMI is part of the identity. |
 | `--min-length N`, `--max-length N` | Length limits after trimming (`--min-length` defaults to 20 when processing). |
 | `--min-quality Q` | Discard reads whose mean Phred is below Q. |
@@ -235,7 +240,7 @@ Written to `--output-dir`:
 | `<input>_trimmed.fastq.gz` | `--trim` / `--out1` | Processed reads, one file per input (and mate), or the `--out1`/`--out2` paths. |
 | `batch_report.html`, `batch_report.json` | several samples | Overview table with links to each report. |
 | `comparison.html` | `--compare` | All samples overlaid in each chart. |
-| `<run>_summary.tsv` | `--tsv` | One row per file: reads, bases, lengths, N50, GC, quality, Q20/Q30, adapters, duplication, filtered reads, status, flagged modules. |
+| `<run>_summary.tsv` | `--tsv` | One row per file: reads, bases, lengths, N50, GC, quality, Q20/Q30, adapters, duplication, filtered reads, PhiX %, distinct %, library size, optical duplicates %, overlap error rate, status, flagged modules. |
 | `<run>_mqc.json` | `--multiqc` | MultiQC custom content (General Statistics columns). |
 
 `<sample>` is the file name without sequence and compression extensions; a pair uses the common prefix of both
@@ -245,7 +250,7 @@ names (`S1_R1.fq.gz` + `S1_R2.fq.gz` → `S1`).
 
 ```jsonc
 {
-  "tool": "BioFastq-A", "version": "2.4.0", "schema_version": 2,
+  "tool": "BioFastq-A", "version": "2.5.0", "schema_version": 2,
   "generated": "2026-12-14 21:58:02", "processing_time_seconds": 1.37, "command": "biofastq-a bench_1m.fastq.gz",
   "files": [{
     "sample": "bench_1m", "file_path": "bench_1m.fastq.gz", "format": "FASTQ (gzip)", "phred_offset": 33,
@@ -259,7 +264,22 @@ names (`S1_R1.fq.gz` + `S1_R2.fq.gz` → `S1`).
     "trimming": { … }, "filtering": { … },
     "distributions": { … },         // per-position quality and content, length, GC, expected errors, duplication levels, …
     "adapters": [ … ], "overrepresented_sequences": [ … ], "kmers": [ … ],
-    "header": { … }, "lanes": [ … ], "duplication": { … }
+    "header": { … }, "lanes": [ … ], "duplication": { … },
+    "phix": { "reads": 0, "percent": 0.0 },
+    "complexity": { … },            // single-end; paired-end runs report it per pair, under "pair"
+    "pair": {                       // paired-end runs
+      "pairs": 20000000, "overlap_percent": 3.02, "insert_size_median": …, …,
+      "complexity": { "method": "rational function (Good–Toulmin)", "reads": 20000000,
+                      "distinct_reads_estimate": 19795360, "sampling_rate": 0.03125,
+                      "library_size_estimate": 970647938, "marginal_distinct_percent": 98.44,
+                      "projected_distinct_reads": { "2x": 39435441, "5x": 97676054, "10x": 192793961 },
+                      "optical_duplicates": { "distance_pixels": 100, "duplicates_examined": 5391, "optical": 15, … },
+                      "curve_reads_distinct": [ … ], "count_histogram": [ … ] },
+      "error_profile": { "overlapping_pairs": 603891, "overlap_bases": 35558338, "mismatch_percent": 0.7753,
+                         "reference_quality": 36, "reference_error_percent": 0.0789,
+                         "read1": { "error_percent": 0.2555, "calibration": [ … ], "cycle_error_percent": [ … ],
+                                    "substitutions": { "A>C": …, … } }, "read2": { … } }
+    }
   }]
 }
 ```
@@ -284,7 +304,10 @@ Each module gets a pass/warn/fail call (FastQC-like thresholds; long-read data u
 | Duplication level | Exact duplicate rate for up to 2 M distinct sequences, then a HyperLogLog estimate (≈ 0.8 % error); duplication-level histogram from the first 200 k reads. |
 | Overrepresented sequences | Sequences above max(0.1 %, 99th percentile), with the matching adapter or “No hit”. |
 | Adapter content | Cumulative adapter curve per position, per-adapter counts. |
-| Per-tile quality | Mean quality per Illumina tile relative to the run (CASAVA 1.8+ headers). |
+| Per-tile quality | Mean quality per Illumina tile relative to the run (CASAVA 1.8+ headers, also inside SRA/ENA names). |
+| Library complexity | Distinct reads (pairs) now and at 2×, 5×, 10× the depth, the library size, and the share of duplicates that are optical. |
+| Error profile (paired-end) | Sequencing error rate per mate, per cycle and per base substitution, and empirical versus reported quality, measured without a reference. |
+| PhiX | Reads from the Illumina PhiX control. |
 
 Also reported: Q10/Q20/Q30 base fractions, error-weighted mean quality, the expected-errors distribution,
 5-mer observed/expected enrichment, lanes, index/barcode frequencies, chastity-filtered reads, paired-end insert
@@ -313,7 +336,8 @@ Illumina and MGI adapters are also trimmed when only their first `--adapter-min-
 
 All steps run in one pass per read, in this order:
 
-0. UMI extraction (`--umi`), then, for pairs, overlap detection and overlap base correction (`--correction`);
+0. PhiX removal (`--remove-phix`), UMI extraction (`--umi`), then, for pairs, overlap detection and overlap base
+   correction (`--correction`);
 1. paired-end overlap cut: when the insert is shorter than the read, both mates are cut to the insert size, which
    removes adapter read-through without needing its sequence;
 2. hard trims (`--trim-front`, `--trim-tail`);
@@ -334,6 +358,29 @@ copy survives. Memory is about 16 bytes per distinct read (about 1.6 GB for 100 
 
 When any processing option is given, the report's main statistics describe the processed reads and a
 before/after table shows the raw values, the trimming counts and the reasons reads were filtered.
+
+### Library complexity, error profile and PhiX
+
+These answer questions that usually need extra tools (preseq, Picard, an alignment to PhiX or to a reference), from
+the same single pass:
+
+- **Library complexity.** Every read (single-end) or pair (both mates) gets a key from its first 50 bases. Keys are
+  counted exactly in a hash sample: all of them while there are fewer than a million distinct keys, then a uniform
+  1/2, 1/4, … share chosen by hash value, which leaves how often each sampled sequence was seen unchanged. From those
+  counts: the yield at lower depths by exact subsampling, and at higher depths by the Good–Toulmin estimator made
+  convergent with a rational-function (continued-fraction) approximation, as preseq does; the library size from the
+  Lander–Waterman model (as Picard `EstimateLibraryComplexity`); and optical duplicates, copies of a sequence close to
+  each other on the same tile (tile and x/y from the read names), grouped transitively. The yield curve assumes the
+  reads are a random sample of the library: in a coordinate-sorted FASTQ the first reads come from one region.
+- **Error profile.** Where R1 and R2 overlap, each base was read twice, once from each strand. The calls are
+  compared, grouped by the quality of both calls. The quality value whose calls agree with each other best is the
+  reference; the error rate of a quality value is its mismatch rate against reference-quality calls, minus the
+  reference's own error. This gives each mate's error rate, its error rate per cycle, its substitution spectrum
+  (A→C, …), and calibration: the empirical Phred of every reported quality value. It needs no reference genome and
+  is not affected by real variants, which both mates carry.
+- **PhiX.** Up to 4 k-mers (k = 24) spread along each read are looked up in the k-mers of both strands of the
+  PhiX174 genome (NC_001422.1, embedded in the binary); a read matches if any of them is present. A bit filter that
+  fits in L1 cache rejects other k-mers, so the screen costs almost nothing. `--remove-phix` drops the matches.
 
 ---
 
@@ -445,6 +492,8 @@ Exit status: 0 success · 1 error (unreadable file, invalid option, …) · 2 a 
 - **Single pass, constant memory.** Duplication uses an exact fingerprint set up to 2 M distinct sequences and then
   switches to a mergeable HyperLogLog sketch; overrepresented sequences, the duplication-level histogram and the
   quality-versus-length scatter use bounded samples.
+- **Ordered merging off the critical path.** Chunk results are merged, written and snapshotted on a separate thread,
+  so workers move on to the next batch while the previous one is absorbed.
 - **Fast inner loops.** Adapters are matched with one Aho-Corasick automaton for all sequences (and the raw-read hit
   is reused when trimming), line scanning uses SIMD `memchr`, paired-end overlap detection compares 8 bases per
   word, and per-position statistics are flat arrays with packed base counters.

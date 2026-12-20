@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use crate::core::accum::{ReadStats, LEN_HIST_CAP};
 use crate::core::adapters::AdapterSet;
 use crate::core::analyzer::{FileAccumulator, PairAccum, DUP_KEY_LEN};
+use crate::core::complexity::optical_distance_for;
 use crate::core::header::{detect_platform, illumina_run_info};
 use crate::types::{
     hist_percentiles, BarcodeCount, FileStats, HeaderInfo, LaneStats, OverrepSeq, PairStats, QcStatus, PHRED_BUCKETS,
@@ -100,6 +101,7 @@ pub fn finish_file(acc: FileAccumulator, adapters: &AdapterSet, info: FinishInfo
         }
     }
     f.dup_level_histogram = dup_level_histogram(&acc.dup_sample);
+    f.phix_reads = acc.phix_screen.then_some(acc.phix_reads);
     f.overrepresented_sequences = finish_overrep(&acc.overrep, acc.overrep_sampled, adapters);
 
     // Illumina tiles / lanes
@@ -150,6 +152,10 @@ pub fn finish_file(acc: FileAccumulator, adapters: &AdapterSet, info: FinishInfo
             percentage: c as f64 / acc.barcode_sampled.max(1) as f64 * 100.0,
         })
         .collect();
+    if let Some(cx) = &acc.complexity {
+        let d = acc.optical_distance.unwrap_or_else(|| optical_distance_for(header.instrument.as_deref()));
+        f.complexity = cx.finish(d);
+    }
     f.header = header;
 
     // Raw (pre-processing) statistics
@@ -191,13 +197,27 @@ pub fn snapshot(acc: &FileAccumulator, adapters: &AdapterSet, info: &FinishInfo,
     f
 }
 
-pub fn finish_pair(p: &PairAccum) -> PairStats {
+/// Paired-end summary. Complexity and the error profile are computed only
+/// when `first_id` (the first R1 name, used to recognise the instrument) is
+/// given, i.e. not for live progress snapshots.
+pub fn finish_pair(p: &PairAccum, first_id: Option<&[u8]>) -> PairStats {
+    let (complexity, error_profile) = match first_id {
+        Some(id) => {
+            let d = p
+                .optical_distance
+                .unwrap_or_else(|| optical_distance_for(illumina_run_info(id).map(|(inst, _, _)| inst).as_deref()));
+            (p.complexity.as_ref().and_then(|c| c.finish(d)), p.errors.finish())
+        }
+        None => (None, None),
+    };
     PairStats {
         pairs: p.pairs,
         pairs_passed: p.pairs_passed,
         overlapping_pairs: p.overlapping,
         insert_size_hist: p.insert_hist.clone(),
         name_mismatches: p.name_mismatches,
+        complexity,
+        error_profile,
     }
 }
 
