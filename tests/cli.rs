@@ -139,6 +139,12 @@ fn read_modifying_options_need_the_right_input() {
         (&["--umi", "read2:8"][..], "--umi read2 needs paired-end input"),
         (&["--umi", "read1:0"][..], "UMI length must be between 1 and 100"),
         (&["--umi-prefix", "X"][..], "--umi"),
+        (&["--merge"][..], "--merge needs paired-end input"),
+        (&["--unpaired-out", "u.fq"][..], "--unpaired-out needs paired-end input"),
+        (&["--merged-out", "m.fq"][..], "--merge"),
+        (&["--trim", "--out1", "x.fq", "--failed-out", "x.fq"][..], "--out1 and --failed-out are the same file"),
+        (&["--failed-out", SAMPLE][..], "would overwrite an input file"),
+        (&[SAMPLE, "--failed-out", "f.fq"][..], "--failed-out can only be used with a single input"),
     ] {
         let out = run(&[&[SAMPLE, "--headless", "--no-html", "--no-json"][..], args].concat());
         assert!(!out.status.success(), "{args:?} should fail");
@@ -173,4 +179,68 @@ fn dedup_and_umi_write_processed_reads() {
         .unwrap();
     let first = reads.lines().next().unwrap();
     assert!(first.contains(":UMI_"), "UMI in the read name: {first}");
+}
+
+/// Two mates that overlap completely (the sample's reads and their reverse complements).
+fn overlapping_mates(dir: &Path) -> (String, String) {
+    let text = std::fs::read_to_string(SAMPLE).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let rc = |s: &str| -> String {
+        let comp = |b| match b {
+            'A' => 'T',
+            'C' => 'G',
+            'G' => 'C',
+            'T' => 'A',
+            _ => 'N',
+        };
+        s.chars().rev().map(comp).collect()
+    };
+    let mate2: String = lines
+        .chunks(4)
+        .map(|r| format!("{}\n{}\n+\n{}\n", r[0], rc(r[1]), r[3].chars().rev().collect::<String>()))
+        .collect();
+    let paths = ["s_R1.fastq", "s_R2.fastq"].map(|n| dir.join(n).to_str().unwrap().to_string());
+    std::fs::write(&paths[0], text).unwrap();
+    std::fs::write(&paths[1], mate2).unwrap();
+    let [a, b] = paths;
+    (a, b)
+}
+
+#[test]
+fn merge_writes_a_default_file_and_reports_it() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = overlapping_mates(d.path());
+    let o = d.path().to_str().unwrap();
+    // --paired takes any number of pairs, so output names have to be automatic.
+    let out = run(&["--paired", &a, &b, "--merge", "--tsv", "--multiqc", "--headless", "-o", o]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(d.path().join("s_merged.fastq.gz").exists());
+    let report = json(&d.path().join("s_report.json"));
+    let f = &report["files"][0];
+    let merged = f["pair"]["merged"]["pairs"].as_u64().unwrap();
+    assert!(merged > 600, "{merged}");
+    assert_eq!(f["extra_outputs"][0]["kind"], "merged");
+    assert_eq!(f["extra_outputs"][0]["reads"], merged);
+    let tsv = std::fs::read_to_string(d.path().join("s_summary.tsv")).unwrap();
+    let rows: Vec<Vec<&str>> = tsv.lines().map(|l| l.split('\t').collect()).collect();
+    let col = rows[0].iter().position(|c| *c == "merged_percent").unwrap();
+    let pct = f["pair"]["merged"]["percent_of_passing_pairs"].as_f64().unwrap();
+    assert!((rows[1][col].parse::<f64>().unwrap() - pct).abs() < 0.01);
+    let html = std::fs::read_to_string(d.path().join("s_report.html")).unwrap();
+    assert!(html.contains("Merged pairs") && html.contains("s_merged.fastq.gz"));
+}
+
+#[test]
+fn merged_reads_to_stdout_are_not_mixed_with_the_summary() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = overlapping_mates(d.path());
+    let o = d.path().to_str().unwrap();
+    let out = run(&[&a, "--in2", &b, "--merge", "--merged-out", "-", "--headless", "--no-html", "-o", o]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(!lines.is_empty() && lines.len().is_multiple_of(4));
+    for r in lines.chunks(4) {
+        assert!(r[0].starts_with('@') && r[2] == "+" && r[1].len() == r[3].len(), "{r:?}");
+    }
 }

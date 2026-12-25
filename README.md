@@ -25,6 +25,7 @@ BioFastq-A reads FASTQ or FASTA (plain, gzip/BGZF, bzip2, xz, zstd or stdin) and
   rate and quality-score calibration** without a reference genome (from where R1 and R2 overlap), and **PhiX
   spike-in** content;
 - optionally trims and filters the reads (adapters, paired-end overlap, poly-G/X, sliding-window and per-base quality, hard trims, length, N, mean quality, expected errors, complexity), corrects bases in the R1/R2 overlap, removes duplicates and moves UMIs into read names, reporting statistics both before and after;
+- merges overlapping read pairs into single consensus reads, and can keep every discarded or orphaned read in its own file;
 - writes a self-contained interactive HTML report, JSON (schema v2), a TSV summary and MultiQC custom content, and suggests trimming options from what it found;
 - shows a live terminal dashboard, or a progress line in scripts.
 
@@ -119,6 +120,7 @@ biofastq-a R1.fq.gz --in2 R2.fq.gz --trim --poly-g    # paired-end trimming
 biofastq-a --paired *_R1_*.fq.gz *_R2_*.fq.gz -o qc/  # pair many files by name
 biofastq-a reads.fq.gz --trim --cut-right --min-length 50 --max-ee 2
 biofastq-a R1.fq.gz --in2 R2.fq.gz --trim --correction --dedup   # overlap correction + pair dedup
+biofastq-a R1.fq.gz --in2 R2.fq.gz --trim --merge                # one read per overlapping pair → *_merged.fastq.gz
 biofastq-a R1.fq.gz --in2 R2.fq.gz --umi read1:8:2 --trim        # 8 bp UMI + 2 bp spacer → read names
 zcat run.fq.gz | biofastq-a - --headless              # stdin
 biofastq-a ont.fastq.gz --min-length 1000 --min-quality 10 --trim   # long reads (auto-detected)
@@ -205,6 +207,10 @@ from the instrument in the read names).
 |---|---|
 | `--trim` | Clip adapters and write processed reads to `<sample>_trimmed.fastq.gz`. |
 | `--out1 FILE`, `--out2 FILE` | Output paths for processed reads (`.gz` → gzip, `-` → stdout). `--out1` alone also enables output. |
+| `--merge` | Paired-end: merge overlapping mates into one read. Merged pairs go to `<sample>_merged.fastq.gz`, the other pairs to the usual R1/R2 outputs. |
+| `--merged-out FILE` | Output path for merged reads (`-` → stdout). |
+| `--failed-out FILE` | Write discarded reads as they were in the input, with `filter=<reason>` added to the name (`too_short`, `low_quality`, `duplicate`, `mate_filtered`, …). |
+| `--unpaired-out FILE` | Paired-end: write processed reads whose mate was discarded (R1 and R2 in one file). |
 | `--compression-level N` | gzip level of processed reads, 0–9 (default 4). |
 | `--adapter SEQ` | Extra adapter to detect and trim (repeatable, ≥ 6 bp of A/C/G/T/N). |
 | `--adapter-min-overlap N` | Shortest partial adapter trimmed at the 3′ end (default 5; 0 = full matches only). |
@@ -237,9 +243,10 @@ Written to `--output-dir`:
 | `<sample>_report.html` | always (unless `--no-html`) | Interactive, self-contained report: no network access needed. |
 | `<sample>_report.json` | always (unless `--no-json`) | All metrics, schema version 2. |
 | `<input>_trimmed.fastq.gz` | `--trim` / `--out1` | Processed reads, one file per input (and mate), or the `--out1`/`--out2` paths. |
+| `<sample>_merged.fastq.gz` | `--merge` | Merged read pairs. |
 | `batch_report.html`, `batch_report.json` | several samples | Overview table with links to each report. |
 | `comparison.html` | `--compare` | All samples overlaid in each chart. |
-| `<run>_summary.tsv` | `--tsv` | One row per file: reads, bases, lengths, N50, GC, quality, Q20/Q30, adapters, duplication, filtered reads, PhiX %, distinct %, library size, optical duplicates %, overlap error rate, status, flagged modules. |
+| `<run>_summary.tsv` | `--tsv` | One row per file: reads, bases, lengths, N50, GC, quality, Q20/Q30, adapters, duplication, filtered reads, PhiX %, distinct %, library size, optical duplicates %, overlap error rate, merged %, status, flagged modules. |
 | `<run>_mqc.json` | `--multiqc` | MultiQC custom content (General Statistics columns). |
 
 `<sample>` is the file name without sequence and compression extensions; a pair uses the common prefix of both
@@ -265,9 +272,14 @@ names (`S1_R1.fq.gz` + `S1_R2.fq.gz` → `S1`).
     "adapters": [ … ], "overrepresented_sequences": [ … ], "kmers": [ … ],
     "header": { … }, "lanes": [ … ], "duplication": { … },
     "phix": { "reads": 0, "percent": 0.0 },
+    "extra_outputs": [ { "kind": "failed", "path": "failed.fq.gz", "reads": 1234 } ],   // merged, unpaired, failed reads
     "complexity": { … },            // single-end; paired-end runs report it per pair, under "pair"
     "pair": {                       // paired-end runs
       "pairs": 20000000, "overlap_percent": 3.02, "insert_size_median": …, …,
+      "merged": { "pairs": …, "percent_of_passing_pairs": …, "mean_length": …, … },     // --merge
+      "adapter_read_through": { "pairs": …, "percent": …,
+                                "read1_adapter": { "sequence": "AGATCGGAAGAGCACACG…", "known_as": "Illumina TruSeq Read 1" },
+                                "read2_adapter": { … } },
       "complexity": { "method": "rational function (Good–Toulmin)", "reads": 20000000,
                       "distinct_reads_estimate": 19795360, "sampling_rate": 0.03125,
                       "library_size_estimate": 970647938, "marginal_distinct_percent": 98.44,
@@ -306,6 +318,7 @@ Each module gets a pass/warn/fail call (FastQC-like thresholds; long-read data u
 | Per-tile quality | Mean quality per Illumina tile relative to the run (CASAVA 1.8+ headers, also inside SRA/ENA names). |
 | Library complexity | Distinct reads (pairs) now and at 2×, 5×, 10× the depth, the library size, and the share of duplicates that are optical. |
 | Error profile (paired-end) | Sequencing error rate per mate, per cycle and per base substitution, and empirical versus reported quality, measured without a reference. |
+| Adapter read-through (paired-end) | Pairs whose insert is shorter than the read, and each mate's adapter sequence, reconstructed from the reads. |
 | PhiX | Reads from the Illumina PhiX control. |
 
 Also reported: Q10/Q20/Q30 base fractions, error-weighted mean quality, the expected-errors distribution,
@@ -347,13 +360,28 @@ All steps run in one pass per read, in this order:
 7. poly-X tail (`--poly-x`);
 8. filters: length, N count, mean quality, expected errors, complexity. In paired-end mode a pair is kept only if
    both mates pass;
-9. duplicate removal (`--dedup`).
+9. duplicate removal (`--dedup`);
+10. pair merging (`--merge`).
 
 `--dedup` compares 64-bit fingerprints of the raw sequence (R1 and R2 together for pairs). Duplicates are marked in
 input order before the parallel stage, so the first copy is always the one kept and the output does not depend on
 the thread count; identical reads are trimmed identically, so a kept copy is never lost to a filter while a later
 copy survives. Memory is about 16 bytes per distinct read (about 1.6 GB for 100 million distinct pairs).
 `--correction`, `--dedup` and `--umi` change the reads, so like `--trim` they write processed reads.
+
+`--merge` places both mates on the fragment using the insert size found from their overlap (`--overlap-len`,
+`--overlap-diff`) and writes one read from the first kept base of R1 to the first kept base of R2, so adapter
+read-through is never included, with or without `--trim`. Where both mates cover a base and agree, it gets the higher
+of the two qualities; where they disagree, the more confident call wins and its quality is reduced to the difference of
+the two (at least Q2). A pair stays unmerged if trimming left a gap between the mates or if the merged read would be
+outside `--min-length`/`--max-length`. The filters look at the mates before merging, and the per-mate statistics
+describe all passing pairs, merged or not.
+
+`--failed-out` and, for pairs, `--unpaired-out` complete the outputs of passing reads: with them, every read of a
+well-formed record or pair ends up in exactly one file. Without `--unpaired-out`, a good read whose mate is discarded
+goes to the failed reads as `mate_filtered`. Malformed records, their mates, and surplus records when one mate file is
+longer are only counted. These two options do not by themselves write the passing reads; add `--trim` or `--out1` for
+that.
 
 When any processing option is given, the report's main statistics describe the processed reads and a
 before/after table shows the raw values, the trimming counts and the reasons reads were filtered.
@@ -377,6 +405,10 @@ the same single pass:
   reference's own error. This gives each mate's error rate, its error rate per cycle, its substitution spectrum
   (A→C, …), and calibration: the empirical Phred of every reported quality value. It needs no reference genome and
   is not affected by real variants, which both mates carry.
+- **Adapters from read-through.** When an insert is shorter than the read, the overlap tells exactly where the
+  fragment ends and the adapter begins. Stacking those tails and taking the majority base per position (at least 20
+  reads, 70 % agreement, up to 32 bp) gives each mate's adapter without knowing it in advance. If it is not one of the
+  built-in adapters, the report suggests the matching `--adapter` option.
 - **PhiX.** Up to 4 k-mers (k = 24) spread along each read are looked up in the k-mers of both strands of the
   PhiX174 genome (NC_001422.1, embedded in the binary); a read matches if any of them is present. A bit filter that
   fits in L1 cache rejects other k-mers, so the screen costs almost nothing. `--remove-phix` drops the matches.

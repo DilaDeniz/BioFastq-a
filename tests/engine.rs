@@ -868,3 +868,245 @@ fn single_end_complexity_and_umi_keep_tile_statistics() {
     assert_eq!(u.per_tile_quality.len(), 3);
     assert_eq!(u.trim.umi_extracted, 1000);
 }
+
+/// Reads of `len` bases from both ends of `frag`, running into the adapters.
+fn sequence_pair(frag: &str, len: usize, adapters: (&str, &str)) -> (String, String) {
+    let read = |s: &str, adapter: &str| format!("{s}{adapter}{}", "A".repeat(len)).chars().take(len).collect();
+    (read(frag, adapters.0), read(&revcomp(frag), adapters.1))
+}
+
+const TRUSEQ: (&str, &str) = ("AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC", "AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT");
+
+fn path_in(d: &Path, name: &str) -> String {
+    d.join(name).to_str().unwrap().to_string()
+}
+
+fn with_threads<T: Send>(n: usize, f: impl FnOnce() -> T + Send) -> T {
+    rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(f)
+}
+
+#[test]
+fn merging_rebuilds_the_fragments() {
+    let d = tmp();
+    let (mut r1, mut r2) = (String::new(), String::new());
+    let (mut fragments, mut unmerged) = (Vec::new(), Vec::new());
+    for i in 0..3000u64 {
+        // Inserts of 40-169 bp overlap by at least 30 bp with 100 bp reads; every tenth is too long.
+        let insert = if i % 10 == 9 { 300 } else { 40 + (i as usize * 7) % 130 };
+        let frag = dna(i + 1, insert);
+        let (a, b) = sequence_pair(&frag, 100, TRUSEQ);
+        r1.push_str(&format!("@p{i}/1 lib=x\n{a}\n+\n{}\n", "5".repeat(100)));
+        r2.push_str(&format!("@p{i}/2 lib=x\n{b}\n+\n{}\n", "I".repeat(100)));
+        if insert == 300 {
+            unmerged.push((format!("p{i}/1 lib=x"), a));
+        } else {
+            fragments.push((format!("p{i} lib=x"), frag));
+        }
+    }
+    let p1 = write(d.path(), "m_R1.fq", &r1);
+    let p2 = write(d.path(), "m_R2.fq", &r2);
+    let run = |threads: usize| {
+        let cfg = ProcessConfig {
+            merge: true,
+            merged_out: Some(path_in(d.path(), &format!("merged{threads}.fq.gz"))),
+            ..with_outputs(d.path(), ProcessConfig::default())
+        };
+        with_threads(threads, || analyze_pair(p1.to_str().unwrap(), p2.to_str().unwrap(), &cfg).unwrap())
+    };
+    let (a, b) = run(1);
+    let out = read_output(&d.path().join("merged1.fq.gz"));
+    let merged = fastq_records(&out);
+    assert_eq!(merged.len(), 2700);
+    for ((name, seq, qual), (id, frag)) in merged.iter().zip(&fragments) {
+        assert_eq!((name, seq), (id, frag));
+        // Q20 where only R1 reaches, Q40 wherever R2 was read.
+        let r1_only = frag.len().saturating_sub(100);
+        assert_eq!(*qual, format!("{}{}", "5".repeat(r1_only), "I".repeat(frag.len() - r1_only)));
+    }
+    let o1 = fastq_records(&read_output(&d.path().join("o1.fq")));
+    let o2 = fastq_records(&read_output(&d.path().join("o2.fq")));
+    assert_eq!(o1.iter().map(|r| (r.0.clone(), r.1.clone())).collect::<Vec<_>>(), unmerged);
+    assert_eq!(o2.len(), 300);
+
+    let pair = a.pair.as_ref().unwrap();
+    let m = pair.merged.as_ref().unwrap();
+    assert_eq!((m.pairs, m.conflicts, pair.pairs_passed), (2700, 0, 3000));
+    assert_eq!(m.bases, fragments.iter().map(|f| f.1.len() as u64).sum::<u64>());
+    assert_eq!(pair.merged_pct(), Some(90.0));
+    // The per-mate statistics describe every passing pair, merged or not.
+    assert_eq!((a.read_count, b.read_count), (3000, 3000));
+    assert_eq!((a.extra_outputs[0].kind, a.extra_outputs[0].reads), ("merged", 2700));
+
+    run(4);
+    assert_eq!(out, read_output(&d.path().join("merged4.fq.gz")), "output independent of threads");
+}
+
+#[test]
+fn every_read_ends_up_in_exactly_one_file() {
+    let d = tmp();
+    let (mut r1, mut r2) = (String::new(), String::new());
+    let mut input = std::collections::HashMap::new();
+    for i in 0..2000u64 {
+        // Every fifth pair repeats an earlier one.
+        let key = if i % 5 == 4 { i - 4 } else { i };
+        let frag = dna(key + 1, if key % 2 == 0 { 120 } else { 400 });
+        let (a, b) = sequence_pair(&frag, 100, TRUSEQ);
+        // Low quality: R1 of every 7th, R2 of every 11th fragment (both for 77).
+        let q = |bad: bool| (if bad { "&" } else { "I" }).repeat(100);
+        let (qa, qb) = (q(key % 7 == 0), q(key % 11 == 0));
+        r1.push_str(&format!("@p{i}/1\n{a}\n+\n{qa}\n"));
+        r2.push_str(&format!("@p{i}/2\n{b}\n+\n{qb}\n"));
+        input.insert(format!("p{i}/1"), (a, qa));
+        input.insert(format!("p{i}/2"), (b, qb));
+    }
+    let p1 = write(d.path(), "e_R1.fq", &r1);
+    let p2 = write(d.path(), "e_R2.fq", &r2);
+    let run = |threads: usize| {
+        let cfg = ProcessConfig {
+            merge: true,
+            dedup: true,
+            min_avg_quality: 20,
+            merged_out: Some(path_in(d.path(), &format!("m{threads}.fq"))),
+            unpaired_out: Some(path_in(d.path(), &format!("u{threads}.fq"))),
+            failed_out: Some(path_in(d.path(), &format!("f{threads}.fq"))),
+            ..with_outputs(d.path(), ProcessConfig::default())
+        };
+        with_threads(threads, || analyze_pair(p1.to_str().unwrap(), p2.to_str().unwrap(), &cfg).unwrap())
+    };
+    let (a, _) = run(1);
+    let read = |name: &str| fastq_records(&read_output(&d.path().join(name)));
+    let (merged, unpaired, failed) = (read("m1.fq"), read("u1.fq"), read("f1.fq"));
+
+    let mut seen: Vec<String> = Vec::new();
+    seen.extend(merged.iter().flat_map(|r| [format!("{}/1", r.0), format!("{}/2", r.0)]));
+    seen.extend(["o1.fq", "o2.fq"].iter().flat_map(|f| read(f)).map(|r| r.0));
+    seen.extend(unpaired.iter().map(|r| r.0.clone()));
+    seen.extend(failed.iter().map(|r| r.0.split(' ').next().unwrap().to_string()));
+    seen.sort();
+    let mut all: Vec<String> = input.keys().cloned().collect();
+    all.sort();
+    assert_eq!(seen, all, "each read exactly once");
+
+    // Expected routing, from the way the input was built.
+    let good = |i: u64| (!i.is_multiple_of(7), !i.is_multiple_of(11));
+    let first_copies = (0..2000u64).filter(|i| i % 5 != 4);
+    let singles = first_copies.filter(|&i| good(i).0 != good(i).1).count();
+    assert_eq!(unpaired.len(), singles);
+    for (name, seq, qual) in &failed {
+        let (id, reason) = name.split_once(" filter=").unwrap();
+        assert_eq!((seq, qual), (&input[id].0, &input[id].1), "failed reads are written unmodified");
+        let i: u64 = id[1..id.len() - 2].parse().unwrap();
+        let key = if i % 5 == 4 { i - 4 } else { i };
+        let (g1, g2) = good(key);
+        let (own, mate) = if id.ends_with("/1") { (g1, g2) } else { (g2, g1) };
+        let expected = match (own, mate) {
+            (true, true) => "duplicate",
+            (true, false) => "mate_filtered",
+            (false, _) => "low_quality",
+        };
+        assert_eq!(reason, expected, "{id}");
+        assert!(i % 5 == 4 || !own, "{id}: only bad reads and later copies fail");
+    }
+    let counts: Vec<(&str, u64)> = a.extra_outputs.iter().map(|o| (o.kind, o.reads)).collect();
+    let n = |v: &Vec<_>| v.len() as u64;
+    assert_eq!(counts, [("merged", n(&merged)), ("unpaired", n(&unpaired)), ("failed", n(&failed))]);
+
+    run(4);
+    for f in ["m", "u", "f"] {
+        let (x, y) = (read(&format!("{f}1.fq")), read(&format!("{f}4.fq")));
+        assert_eq!(x, y, "{f}: output independent of threads");
+    }
+}
+
+#[test]
+fn failed_single_end_reads_are_written_unmodified() {
+    let d = tmp();
+    let cfg = ProcessConfig {
+        trim_adapters: true,
+        min_avg_quality: 25,
+        failed_out: Some(path_in(d.path(), "failed.fq.gz")),
+        ..Default::default()
+    };
+    let f = analyze_file(SAMPLE, &cfg).unwrap();
+    let failed = fastq_records(&read_output(&d.path().join("failed.fq.gz")));
+    assert!(f.reads_filtered > 0);
+    assert_eq!(failed.len() as u64, f.reads_filtered);
+    assert_eq!(f.extra_outputs[0].reads, f.reads_filtered);
+    assert!(f.trim_output_path.is_none(), "passing reads are only written when asked for");
+    let input: std::collections::HashMap<_, _> =
+        fastq_records(&std::fs::read_to_string(SAMPLE).unwrap()).into_iter().map(|r| (r.0, (r.1, r.2))).collect();
+    let mut low_quality = 0;
+    for (name, seq, qual) in failed {
+        let (id, reason) = name.rsplit_once(" filter=").unwrap();
+        assert_eq!(input[id], (seq, qual));
+        low_quality += (reason == "low_quality") as u64;
+    }
+    assert_eq!(low_quality, f.filter.low_quality);
+}
+
+#[test]
+fn unknown_adapters_are_found_from_read_through() {
+    let d = tmp();
+    let own = ("GTCAGTTACCGATCCATTGCAAGTCCTAGACT", "CTTGACCAGTAGGCATTCGATACCGGTATTGC");
+    let report = |adapters, custom: Vec<Vec<u8>>| {
+        let (mut r1, mut r2) = (String::new(), String::new());
+        for i in 0..400u64 {
+            let (a, b) = sequence_pair(&dna(i + 1, if i % 4 == 0 { 60 } else { 150 }), 100, adapters);
+            r1.push_str(&format!("@p{i}/1\n{a}\n+\n{}\n", "I".repeat(100)));
+            r2.push_str(&format!("@p{i}/2\n{b}\n+\n{}\n", "I".repeat(100)));
+        }
+        let p1 = write(d.path(), "a_R1.fq", &r1);
+        let p2 = write(d.path(), "a_R2.fq", &r2);
+        let cfg = ProcessConfig { custom_adapters: custom, ..Default::default() };
+        analyze_pair(p1.to_str().unwrap(), p2.to_str().unwrap(), &cfg).unwrap()
+    };
+    let suggests = |f: &FileStats, adapter: &str| {
+        let option = format!("--trim --adapter {adapter}");
+        biofastq_a::report::suggest_parameters(f).iter().any(|s| s.option == option)
+    };
+
+    let (a, b) = report(own, vec![]);
+    let pair = a.pair.as_ref().unwrap();
+    let rt = pair.read_through.as_ref().unwrap();
+    assert_eq!((rt.pairs, pair.read_through_pct()), (100, Some(25.0)));
+    let found = rt.adapters.each_ref().map(|x| x.as_ref().unwrap());
+    assert_eq!((found[0].sequence.as_str(), found[1].sequence.as_str()), own);
+    assert!(found.iter().all(|x| x.known_as.is_none()));
+    assert!(suggests(&a, own.0) && suggests(&b, own.1));
+
+    // Known (built-in or given) adapters are named and need no suggestion.
+    let (a, _) = report(TRUSEQ, vec![]);
+    let rt = a.pair.as_ref().unwrap().read_through.clone().unwrap();
+    let names = rt.adapters.map(|x| x.unwrap().known_as.unwrap());
+    assert_eq!(names, ["Illumina TruSeq Read 1", "Illumina TruSeq Read 2"]);
+    let (a, b) = report(own, vec![own.0.into(), own.1.into()]);
+    assert!(!suggests(&a, own.0) && !suggests(&b, own.1));
+}
+
+#[test]
+fn umi_is_kept_out_of_merged_reads_and_inferred_adapters() {
+    let d = tmp();
+    let (mut r1, mut r2) = (String::new(), String::new());
+    let mut expected = Vec::new();
+    for i in 0..200u64 {
+        // R1 starts with a 6 bp UMI and a 2 bp spacer; R2 reads through both before its adapter.
+        let (umi, frag) = (dna(i + 5000, 6), dna(i + 1, 50));
+        let (a, b) = sequence_pair(&format!("{umi}TT{frag}"), 100, TRUSEQ);
+        r1.push_str(&format!("@p{i}/1\n{a}\n+\n{}\n", "I".repeat(100)));
+        r2.push_str(&format!("@p{i}/2\n{b}\n+\n{}\n", "I".repeat(100)));
+        expected.push((format!("p{i}:UMI_{umi}"), frag));
+    }
+    let p1 = write(d.path(), "u_R1.fq", &r1);
+    let p2 = write(d.path(), "u_R2.fq", &r2);
+    let cfg = ProcessConfig {
+        merge: true,
+        merged_out: Some(path_in(d.path(), "m.fq")),
+        umi: Some(biofastq_a::types::UmiConfig::parse("read1:6:2").unwrap()),
+        ..with_outputs(d.path(), ProcessConfig::default())
+    };
+    let (a, _) = analyze_pair(p1.to_str().unwrap(), p2.to_str().unwrap(), &cfg).unwrap();
+    let merged = fastq_records(&read_output(&d.path().join("m.fq")));
+    assert_eq!(merged.into_iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(), expected);
+    let adapters = a.pair.unwrap().read_through.unwrap().adapters.map(|x| x.unwrap().sequence);
+    assert_eq!(adapters, [&TRUSEQ.0[..32], &TRUSEQ.1[..32]]);
+}

@@ -108,16 +108,19 @@ fn validate_inputs(jobs: &[Job], cfg: &ProcessConfig) {
     if stdin_uses > 1 {
         fail("stdin ('-') can only be used once");
     }
-    let out_paths = [&cfg.out1, &cfg.out2];
-    if jobs.len() > 1 && out_paths.iter().any(|o| o.is_some()) {
-        fail("--out1/--out2 can only be used with a single input (or one read pair)");
+    let outputs = cfg.explicit_outputs();
+    if let (true, Some((opt, _))) = (jobs.len() > 1, outputs.first()) {
+        fail(format!("{opt} can only be used with a single input (or one read pair)"));
     }
     if cfg.out2.is_some() && !matches!(jobs.first(), Some(Job::Pair(..))) {
         fail("--out2 needs paired-end input (--in2 or --paired)");
     }
-    for o in out_paths.into_iter().flatten() {
+    for (i, (opt, o)) in outputs.iter().enumerate() {
         if paths.iter().any(|p| same_file(p, o)) {
             fail(format!("output '{o}' would overwrite an input file"));
+        }
+        if let Some((other, _)) = outputs[..i].iter().find(|(_, p)| same_file(p, o)) {
+            fail(format!("{other} and {opt} are the same file '{o}'"));
         }
     }
 }
@@ -363,12 +366,26 @@ fn print_file_summary(f: &FileStats, color: bool) {
             .map(|(m, med, _)| format!(" · insert mean {m:.0} / median {med} bp"))
             .unwrap_or_default();
         rows.push(("Pairs", format!("{} · {:.1}% overlapping{ins}", format_number(p.pairs), p.overlap_pct())));
+        if let (Some(m), Some(pct)) = (&p.merged, p.merged_pct()) {
+            rows.push((
+                "Merged",
+                format!(
+                    "{} pairs ({pct:.1}% of passing pairs) · mean length {:.1} bp",
+                    format_number(m.pairs),
+                    m.mean_length()
+                ),
+            ));
+        }
     }
     if f.malformed_records > 0 {
         rows.push(("Malformed", format!("{} records skipped", format_number(f.malformed_records))));
     }
     if let Some(o) = &f.trim_output_path {
         rows.push(("Output", o.clone()));
+    }
+    // The same files for both mates: listed once.
+    for o in f.extra_outputs.iter().filter(|_| f.mate != Some(2)) {
+        rows.push(("", format!("{} ({} {} reads)", o.path, format_number(o.reads), o.kind)));
     }
     for (k, v) in rows {
         println!("    {k:<12} {v}");
@@ -418,11 +435,12 @@ fn main() {
     }
 
     let quiet = cli.quiet;
+    let reads_to_stdout = cfg.explicit_outputs().iter().any(|(_, p)| *p == "-");
     let use_tui = !cli.headless
         && !quiet
         && stdout().is_terminal()
         && !jobs.iter().any(|j| matches!(j, Job::Single(p) if p == "-"))
-        && cfg.out1.as_deref() != Some("-");
+        && !reads_to_stdout;
     let state = Arc::new(Mutex::new(SharedState::new(jobs.len())));
     let on_log: LogFn = if use_tui {
         Arc::new(|_, _| {})
@@ -544,8 +562,7 @@ fn main() {
     }
 
     // Terminal summary (on stderr when processed reads go to stdout).
-    let to_stdout_data = cfg.out1.as_deref() == Some("-");
-    if !quiet && !to_stdout_data {
+    if !quiet && !reads_to_stdout {
         let color = stdout().is_terminal();
         println!();
         for f in &all {
