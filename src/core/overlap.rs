@@ -92,7 +92,7 @@ pub const CORRECT_HIGH_Q: u8 = 30;
 pub const CORRECT_LOW_Q: u8 = 15;
 
 #[inline]
-fn complement(b: u8) -> u8 {
+pub fn complement(b: u8) -> u8 {
     match b {
         b'A' | b'a' => b'T',
         b'C' | b'c' => b'G',

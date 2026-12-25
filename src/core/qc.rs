@@ -200,7 +200,7 @@ pub fn snapshot(acc: &FileAccumulator, adapters: &AdapterSet, info: &FinishInfo,
 /// Paired-end summary. Complexity and the error profile are computed only
 /// when `first_id` (the first R1 name, used to recognise the instrument) is
 /// given, i.e. not for live progress snapshots.
-pub fn finish_pair(p: &PairAccum, first_id: Option<&[u8]>) -> PairStats {
+pub fn finish_pair(p: &PairAccum, first_id: Option<&[u8]>, adapters: &AdapterSet) -> PairStats {
     let (complexity, error_profile) = match first_id {
         Some(id) => {
             let d = p
@@ -218,6 +218,8 @@ pub fn finish_pair(p: &PairAccum, first_id: Option<&[u8]>) -> PairStats {
         name_mismatches: p.name_mismatches,
         complexity,
         error_profile,
+        merged: p.merged.clone(),
+        read_through: p.read_through.as_ref().map(|r| r.finish(adapters)),
     }
 }
 

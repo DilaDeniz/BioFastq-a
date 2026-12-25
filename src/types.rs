@@ -224,6 +224,14 @@ pub struct ProcessConfig {
     pub remove_phix: bool,
     /// Pixel distance for optical duplicates; `None` = by instrument (100 or 2500).
     pub optical_distance: Option<u32>,
+    /// Paired-end: merge overlapping mates into one read.
+    pub merge: bool,
+    /// Output path of merged reads. Default: `<output_dir>/<sample>_merged.fastq.gz`.
+    pub merged_out: Option<String>,
+    /// Paired-end: write reads that pass while their mate is discarded here.
+    pub unpaired_out: Option<String>,
+    /// Write discarded reads here, unmodified, with the reason in the name.
+    pub failed_out: Option<String>,
 }
 
 /// Where a UMI is read from.
@@ -315,6 +323,10 @@ impl Default for ProcessConfig {
             umi: None,
             remove_phix: false,
             optical_distance: None,
+            merge: false,
+            merged_out: None,
+            unpaired_out: None,
+            failed_out: None,
         }
     }
 }
@@ -342,6 +354,23 @@ impl ProcessConfig {
             || self.dedup
             || self.umi.is_some()
             || self.remove_phix
+            || self.merge
+            || self.unpaired_out.is_some()
+            || self.failed_out.is_some()
+    }
+
+    /// Explicit output paths for reads, with the option that set each.
+    pub fn explicit_outputs(&self) -> Vec<(&'static str, &str)> {
+        [
+            ("--out1", &self.out1),
+            ("--out2", &self.out2),
+            ("--merged-out", &self.merged_out),
+            ("--unpaired-out", &self.unpaired_out),
+            ("--failed-out", &self.failed_out),
+        ]
+        .into_iter()
+        .filter_map(|(o, p)| Some((o, p.as_deref()?)))
+        .collect()
     }
 
     pub fn effective_min_length(&self) -> u64 {
@@ -368,6 +397,23 @@ pub enum FilterReason {
     Duplicate,
     /// The read (pair) comes from the PhiX spike-in (`--remove-phix`).
     Phix,
+}
+
+impl FilterReason {
+    /// Machine-readable name, as in the JSON report and `--failed-out` names.
+    pub fn key(self) -> &'static str {
+        match self {
+            FilterReason::TooShort => "too_short",
+            FilterReason::TooLong => "too_long",
+            FilterReason::TooManyN => "too_many_n",
+            FilterReason::LowQuality => "low_quality",
+            FilterReason::TooManyExpectedErrors => "too_many_expected_errors",
+            FilterReason::LowComplexity => "low_complexity",
+            FilterReason::MateFiltered => "mate_filtered",
+            FilterReason::Duplicate => "duplicate",
+            FilterReason::Phix => "phix",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -572,6 +618,57 @@ pub struct ErrorProfileStats {
     pub substitutions: [[[u64; 4]; 4]; 2],
 }
 
+/// Merged read pairs (`--merge`).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct MergeStats {
+    /// Pairs merged into one read.
+    pub pairs: u64,
+    pub bases: u64,
+    /// Overlapping positions where the mates called different bases.
+    pub conflicts: u64,
+    pub quality_sum: u64,
+    pub quality_bases: u64,
+    pub q30_bases: u64,
+}
+
+impl MergeStats {
+    pub fn mean_length(&self) -> f64 {
+        self.bases as f64 / self.pairs.max(1) as f64
+    }
+    pub fn mean_quality(&self) -> Option<f64> {
+        (self.quality_bases > 0).then(|| self.quality_sum as f64 / self.quality_bases as f64)
+    }
+    pub fn q30_pct(&self) -> Option<f64> {
+        (self.quality_bases > 0).then(|| self.q30_bases as f64 / self.quality_bases as f64 * 100.0)
+    }
+}
+
+/// Adapter reconstructed from paired-end read-through.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct InferredAdapter {
+    pub sequence: String,
+    /// The built-in or custom adapter it matches, if any.
+    pub known_as: Option<String>,
+}
+
+/// Adapter read-through measured from the insert sizes.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ReadThroughStats {
+    /// Pairs whose insert is shorter than a read.
+    pub pairs: u64,
+    /// Adapter following the insert in R1 and in R2.
+    pub adapters: [Option<InferredAdapter>; 2],
+}
+
+/// An additional file of reads written by the run.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReadOutput {
+    /// `merged`, `unpaired` or `failed`.
+    pub kind: &'static str,
+    pub path: String,
+    pub reads: u64,
+}
+
 /// Paired-end summary computed from R1/R2 overlap analysis.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PairStats {
@@ -584,9 +681,20 @@ pub struct PairStats {
     /// Pair-level library complexity (both mates form the key).
     pub complexity: Option<ComplexityStats>,
     pub error_profile: Option<ErrorProfileStats>,
+    /// `None` without `--merge`.
+    pub merged: Option<MergeStats>,
+    /// `None` when adapter detection is off.
+    pub read_through: Option<ReadThroughStats>,
 }
 
 impl PairStats {
+    /// % of pairs that pass the filters and were merged.
+    pub fn merged_pct(&self) -> Option<f64> {
+        self.merged.as_ref().map(|m| m.pairs as f64 / self.pairs_passed.max(1) as f64 * 100.0)
+    }
+    pub fn read_through_pct(&self) -> Option<f64> {
+        self.read_through.as_ref().map(|r| r.pairs as f64 / self.pairs.max(1) as f64 * 100.0)
+    }
     pub fn overlap_pct(&self) -> f64 {
         if self.pairs == 0 {
             0.0
@@ -664,6 +772,8 @@ pub struct FileStats {
     pub trimmed_reads: u64,
     pub trimmed_bases_removed: u64,
     pub trim_output_path: Option<String>,
+    /// Merged, unpaired and failed reads written (the same for both mates).
+    pub extra_outputs: Vec<ReadOutput>,
     pub trim: TrimStats,
     pub reads_filtered: u64,
     pub filter: FilterStats,
@@ -743,6 +853,7 @@ impl FileStats {
             trimmed_reads: 0,
             trimmed_bases_removed: 0,
             trim_output_path: None,
+            extra_outputs: Vec::new(),
             trim: TrimStats::default(),
             reads_filtered: 0,
             filter: FilterStats::default(),

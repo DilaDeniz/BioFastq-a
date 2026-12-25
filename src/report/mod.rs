@@ -176,6 +176,9 @@ pub fn file_json(f: &FileStats) -> Value {
     if let Some(b) = &f.before_trim {
         o.insert("before_processing".into(), summary_json(b));
     }
+    if !f.extra_outputs.is_empty() {
+        o.insert("extra_outputs".into(), json!(f.extra_outputs));
+    }
     if let Some(n) = f.phix_reads {
         o.insert("phix".into(), json!({"reads": n, "percent": r4(n as f64 / f.input_reads().max(1) as f64 * 100.0)}));
     }
@@ -194,6 +197,25 @@ pub fn file_json(f: &FileStats) -> Value {
             "insert_size_mode": ins.map(|i| i.2),
             "name_mismatches": p.name_mismatches,
         });
+        if let Some(m) = &p.merged {
+            pj["merged"] = json!({
+                "pairs": m.pairs,
+                "percent_of_passing_pairs": p.merged_pct().map(r2),
+                "bases": m.bases,
+                "mean_length": r2(m.mean_length()),
+                "mean_quality": m.mean_quality().map(r2),
+                "q30_bases_percent": m.q30_pct().map(r2),
+                "conflicting_bases": m.conflicts,
+            });
+        }
+        if let Some(r) = &p.read_through {
+            pj["adapter_read_through"] = json!({
+                "pairs": r.pairs,
+                "percent": p.read_through_pct().map(r2),
+                "read1_adapter": r.adapters[0],
+                "read2_adapter": r.adapters[1],
+            });
+        }
         if let Some(c) = &p.complexity {
             pj["complexity"] = complexity_json(c);
         }
@@ -327,6 +349,9 @@ pub fn render_multiqc(files: &[&FileStats]) -> String {
         if let Some(e) = overlap_error_pct(f) {
             m.insert("percent_overlap_error".into(), json!(r4(e)));
         }
+        if let Some(p) = f.pair.as_ref().and_then(|p| p.merged_pct()) {
+            m.insert("percent_merged".into(), json!(r2(p)));
+        }
         if f.before_trim.is_some() {
             m.insert("percent_passing_filter".into(), json!(r2(100.0 - f.filtered_pct())));
         }
@@ -347,6 +372,7 @@ pub fn render_multiqc(files: &[&FileStats]) -> String {
         "library_size": {"title": "Library size", "description": "Estimated number of distinct molecules in the library (Lander–Waterman)", "format": "{:,.0f}", "scale": "Purples", "hidden": true},
         "percent_optical_duplicates": {"title": "% Optical", "description": "Duplicates that are optical (close on the same tile) (%)", "min": 0, "max": 100, "suffix": "%", "format": "{:.1f}", "scale": "OrRd", "hidden": true},
         "percent_overlap_error": {"title": "% Error", "description": "Sequencing error rate measured where the mates overlap, without a reference (%)", "min": 0, "suffix": "%", "format": "{:.3f}", "scale": "OrRd"},
+        "percent_merged": {"title": "% Merged", "description": "Passing read pairs merged into one read (%)", "min": 0, "max": 100, "suffix": "%", "format": "{:.1f}", "scale": "Greens"},
         "percent_passing_filter": {"title": "% Pass", "description": "Reads passing trimming/filtering (%)", "min": 0, "max": 100, "suffix": "%", "format": "{:.1f}"},
     });
     serde_json::to_string_pretty(&json!({
@@ -383,6 +409,7 @@ pub const TSV_HEADER: &[&str] = &[
     "library_size",
     "optical_duplicates_percent",
     "overlap_error_percent",
+    "merged_percent",
     "status",
     "warn_modules",
     "fail_modules",
@@ -446,6 +473,7 @@ pub fn render_tsv(files: &[&FileStats]) -> String {
             opt(complexity_of(f).and_then(|c| c.library_size), 0),
             opt(complexity_of(f).and_then(|c| c.optical.as_ref()).map(|o| o.optical_pct), 2),
             opt(overlap_error_pct(f), 4),
+            opt(f.pair.as_ref().and_then(|p| p.merged_pct()), 2),
             status_str(f.worst_status()).to_string(),
             mods(QcStatus::Warn),
             mods(QcStatus::Fail),
@@ -498,6 +526,17 @@ pub fn suggest_parameters(f: &FileStats) -> Vec<Suggestion> {
             .map(|(n, _)| n.as_str())
             .unwrap_or("adapter");
         out.push(s("--trim", format!("{max_ad:.1}% of reads reach adapter sequence (mostly {top})")));
+    }
+    // An adapter that is not in the library, seen where the mates read past the insert.
+    if let (Some(p), Some(m)) = (&f.pair, f.mate) {
+        let unknown = p.read_through.as_ref().and_then(|r| r.adapters[usize::from(m == 2)].as_ref());
+        match (unknown, p.read_through_pct()) {
+            (Some(a), Some(pct)) if a.known_as.is_none() && pct >= 1.0 => out.push(s(
+                &format!("--trim --adapter {}", a.sequence),
+                format!("{pct:.1}% of pairs read through into this adapter, which is not a built-in one"),
+            )),
+            _ => {}
+        }
     }
     // Poly-G at the 3' end (two-colour chemistry: NovaSeq / NextSeq / iSeq).
     let cov = well_covered(f);

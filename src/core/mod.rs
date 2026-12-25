@@ -9,9 +9,11 @@ pub mod errprof;
 pub mod fastq;
 pub mod header;
 pub mod hll;
+pub mod merge;
 pub mod overlap;
 pub mod phix;
 pub mod qc;
+pub mod readthrough;
 pub mod trim;
 
 /// Median of read lengths, used for long-read auto-detection.

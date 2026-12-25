@@ -21,14 +21,16 @@ use crate::core::header::{
     append_umi, mate_base_name, parse_illumina, parse_ont_channel, parse_ont_start_time, read_index, IlluminaFields,
 };
 use crate::core::hll::Hll;
+use crate::core::merge::{merge_pair, Mate, Merged};
 use crate::core::overlap::{correct_overlap, detect_insert, revcomp_into};
 use crate::core::phix::is_phix;
+use crate::core::readthrough::ReadThrough;
 use crate::core::trim::{
     trim_record_with_hit, TrimResult, STEP_ADAPTER, STEP_OVERLAP, STEP_POLY_G, STEP_POLY_X, STEP_QUALITY,
 };
 use crate::types::{
-    FilterReason, FilterStats, ProcessConfig, TrimStats, UmiConfig, UmiLoc, EXACT_DUP_LIMIT, MAX_INSERT_SIZE,
-    MAX_QUAL_VS_LEN_POINTS, OVERREP_SAMPLE,
+    FilterReason, FilterStats, MergeStats, ProcessConfig, TrimStats, UmiConfig, UmiLoc, EXACT_DUP_LIMIT,
+    MAX_INSERT_SIZE, MAX_QUAL_VS_LEN_POINTS, OVERREP_SAMPLE,
 };
 
 /// Bytes of each read used for duplication / overrepresentation keys.
@@ -144,6 +146,8 @@ pub struct ChunkResult {
     pub extras: Extras,
     /// Serialised passing records (uncompressed FASTQ / FASTA).
     pub out: Vec<u8>,
+    /// Discarded input records (single-end, `--failed-out`).
+    pub failed: Vec<u8>,
     pub input_records: u64,
 }
 
@@ -162,15 +166,31 @@ pub struct PairAccum {
     pub complexity: Option<Box<ComplexitySampler>>,
     pub optical_distance: Option<u32>,
     pub errors: ErrorProfile,
+    /// Pairs merged into one read (`None` without `--merge`).
+    pub merged: Option<MergeStats>,
+    /// Adapter read-through (`None` when adapter detection is off).
+    pub read_through: Option<ReadThrough>,
+    /// Reads written as unpaired / as failed.
+    pub unpaired_reads: u64,
+    pub failed_reads: u64,
 }
 
 impl PairAccum {
+    /// Chunk-level accumulator for `an`'s settings.
+    fn for_chunk(an: &Analyzer) -> Self {
+        PairAccum {
+            merged: (an.processing && an.cfg.merge).then(MergeStats::default),
+            read_through: an.cfg.flags.adapter_detection.then(ReadThrough::default),
+            ..Default::default()
+        }
+    }
+
     /// Run-level accumulator for `an`'s settings.
     pub fn for_run(an: &Analyzer) -> Self {
         PairAccum {
             complexity: an.cfg.flags.complexity.then(|| Box::new(ComplexitySampler::new())),
             optical_distance: an.cfg.optical_distance,
-            ..Default::default()
+            ..Self::for_chunk(an)
         }
     }
 
@@ -198,6 +218,14 @@ impl PairAccum {
             }
         }
         self.errors.merge(&o.errors);
+        if let (Some(d), Some(s)) = (self.merged.as_mut(), &o.merged) {
+            d.merge(s);
+        }
+        if let (Some(d), Some(s)) = (self.read_through.as_mut(), &o.read_through) {
+            d.merge(s);
+        }
+        self.unpaired_reads += o.unpaired_reads;
+        self.failed_reads += o.failed_reads;
     }
 }
 
@@ -206,6 +234,12 @@ pub struct PairChunkResult {
     pub r1: ChunkResult,
     pub r2: ChunkResult,
     pub pair: PairAccum,
+    /// Serialised merged reads (`--merge`).
+    pub merged: Vec<u8>,
+    /// Serialised reads whose mate was discarded (`--unpaired-out`).
+    pub unpaired: Vec<u8>,
+    /// Discarded input reads (`--failed-out`).
+    pub failed: Vec<u8>,
 }
 
 /// Immutable, shareable analysis settings.
@@ -234,6 +268,7 @@ impl Analyzer {
             trimmed_by_adapter: vec![0; n],
             extras: Extras { hll: (flags.duplication_check && !ctx.collect_fps).then(Hll::new), ..Default::default() },
             out: Vec::new(),
+            failed: Vec::new(),
             input_records: 0,
         }
     }
@@ -255,6 +290,7 @@ impl Analyzer {
     {
         let mut r = self.new_chunk(&ctx);
         let umi = self.umi();
+        let failed_out = self.cfg.failed_out.is_some();
         let mut id_buf = Vec::new();
         for (i, (raw, dup)) in records.into_iter().enumerate() {
             let gidx = ctx.start_index + i as u64;
@@ -272,7 +308,12 @@ impl Analyzer {
                 }
             }
             match self.prepare(&raw, &rec, None, &mut r) {
-                TrimResult::Drop(reason) => r.filter.add(reason),
+                TrimResult::Drop(reason) => {
+                    r.filter.add(reason);
+                    if failed_out {
+                        write_failed(&raw, reason, &mut r.failed);
+                    }
+                }
                 TrimResult::Keep { start, end, .. } if dup => {
                     // Still part of the library: counted for complexity.
                     if let Some(th) = ctx.complexity {
@@ -280,7 +321,10 @@ impl Analyzer {
                         let coord = || coord_of(parse_illumina(raw.id).as_ref());
                         sample_key(th, key, coord, &mut r.extras);
                     }
-                    r.filter.add(FilterReason::Duplicate)
+                    r.filter.add(FilterReason::Duplicate);
+                    if failed_out {
+                        write_failed(&raw, FilterReason::Duplicate, &mut r.failed);
+                    }
                 }
                 keep => {
                     r.trim.umi_extracted += has_umi as u64;
@@ -313,7 +357,10 @@ impl Analyzer {
     {
         let mut r1 = self.new_chunk(&ctx);
         let mut r2 = self.new_chunk(&ctx);
-        let mut pair = PairAccum::default();
+        let mut pair = PairAccum::for_chunk(self);
+        let (mut merged_out, mut unpaired_out, mut failed_out) = (Vec::new(), Vec::new(), Vec::new());
+        let (write_unpaired, write_failed_reads) = (self.cfg.unpaired_out.is_some(), self.cfg.failed_out.is_some());
+        let mut merged = Merged::default();
         // Complexity is measured per pair here, not per mate.
         let cx = ctx.complexity;
         let ctx = ChunkCtx { complexity: None, ..ctx };
@@ -356,6 +403,10 @@ impl Analyzer {
                     pair.insert_hist.resize(bucket + 1, 0);
                 }
                 pair.insert_hist[bucket] += 1;
+                if let Some(rt) = pair.read_through.as_mut() {
+                    // Bases removed from one mate's 5' end follow the insert in the other.
+                    rt.add_pair(ins, wa.seq, wb.seq, (cycles.1, cycles.0));
+                }
                 if let (true, Some(qa), Some(qb)) = (err_profile, wa.qual, wb.qual) {
                     pair.errors.add_pair(ins, (wa.seq, qa, cycles.0), (wb.seq, qb, cycles.1));
                 }
@@ -400,14 +451,12 @@ impl Analyzer {
                 }
             }
             let phix = TrimResult::Drop(FilterReason::Phix);
+            // Why each mate is discarded, if the pair does not pass.
+            let mut dropped = None;
             match (t1, t2) {
-                _ if t1 == phix || t2 == phix => {
-                    r1.filter.add(FilterReason::Phix);
-                    r2.filter.add(FilterReason::Phix);
-                }
+                _ if t1 == phix || t2 == phix => dropped = Some([FilterReason::Phix; 2]),
                 (TrimResult::Keep { .. }, TrimResult::Keep { .. }) if dup => {
-                    r1.filter.add(FilterReason::Duplicate);
-                    r2.filter.add(FilterReason::Duplicate);
+                    dropped = Some([FilterReason::Duplicate; 2]);
                 }
                 (TrimResult::Keep { .. }, TrimResult::Keep { .. }) => {
                     pair.pairs_passed += 1;
@@ -416,21 +465,70 @@ impl Analyzer {
                         res.trim.bases_corrected += n as u64;
                         res.trim.reads_corrected += (n > 0) as u64;
                     }
+                    // A merged pair is written as one read instead of as two.
+                    let mut ctx = ctx;
+                    if let (Some(stats), Some(ins)) = (pair.merged.as_mut(), insert) {
+                        if self.merge(ins, (&wa, t1), (&wb, t2), &mut merged) {
+                            stats.add(&merged);
+                            if ctx.write_output {
+                                write_merged(wa.id, &merged, &mut merged_out);
+                                ctx.write_output = false;
+                            }
+                        }
+                    }
                     let h = hdr.as_ref();
                     self.accept(&ctx, gidx, &wa, t1, Known { header: h, key: keys.0 }, &mut r1);
                     self.accept(&ctx, gidx, &wb, t2, Known { header: h, key: keys.1 }, &mut r2);
                 }
                 _ => {
-                    for (t, res) in [(t1, &mut r1), (t2, &mut r2)] {
-                        match t {
-                            TrimResult::Drop(reason) => res.filter.add(reason),
-                            TrimResult::Keep { .. } => res.filter.add(FilterReason::MateFiltered),
+                    dropped = Some([t1, t2].map(|t| match t {
+                        TrimResult::Drop(reason) => reason,
+                        TrimResult::Keep { .. } => FilterReason::MateFiltered,
+                    }));
+                }
+            }
+            if let Some(reasons) = dropped {
+                let mates = [(&a, &wa, t1, &mut r1), (&b, &wb, t2, &mut r2)];
+                for ((raw, rec, t, res), reason) in mates.into_iter().zip(reasons) {
+                    res.filter.add(reason);
+                    match t {
+                        // A later copy of a duplicate pair is no new information.
+                        TrimResult::Keep { start, end, .. }
+                            if write_unpaired && reason == FilterReason::MateFiltered && !dup =>
+                        {
+                            pair.unpaired_reads += 1;
+                            write_record(
+                                rec.id,
+                                &rec.seq[start..end],
+                                rec.qual.map(|q| &q[start..end]),
+                                &mut unpaired_out,
+                            );
                         }
+                        _ if write_failed_reads => {
+                            pair.failed_reads += 1;
+                            write_failed(raw, reason, &mut failed_out);
+                        }
+                        _ => {}
                     }
                 }
             }
         }
-        PairChunkResult { r1, r2, pair }
+        PairChunkResult { r1, r2, pair, merged: merged_out, unpaired: unpaired_out, failed: failed_out }
+    }
+
+    /// Merge a passing pair. `false` when trimming left a gap between the mates
+    /// or the merged read would be outside the length limits.
+    fn merge(&self, insert: usize, a: (&RecordRef, TrimResult), b: (&RecordRef, TrimResult), out: &mut Merged) -> bool {
+        let (TrimResult::Keep { start: s1, end: e1, .. }, TrimResult::Keep { start: s2, end: e2, .. }) = (a.1, b.1)
+        else {
+            return false;
+        };
+        let r1 = Mate { seq: a.0.seq, qual: a.0.qual, kept: (s1, e1) };
+        let r2 = Mate { seq: b.0.seq, qual: b.0.qual, kept: (s2, e2) };
+        merge_pair(insert, r1, r2, out) && {
+            let n = out.seq.len() as u64;
+            n >= self.cfg.effective_min_length() && self.cfg.max_length.is_none_or(|m| n <= m)
+        }
     }
 
     /// UMI settings, when processing is active.
@@ -594,27 +692,43 @@ impl Analyzer {
         }
 
         if ctx.write_output {
-            let out = &mut r.out;
-            match qual {
-                Some(q) => {
-                    out.push(b'@');
-                    out.extend_from_slice(rec.id);
-                    out.push(b'\n');
-                    out.extend_from_slice(seq);
-                    out.extend_from_slice(b"\n+\n");
-                    out.extend_from_slice(q);
-                    out.push(b'\n');
-                }
-                None => {
-                    out.push(b'>');
-                    out.extend_from_slice(rec.id);
-                    out.push(b'\n');
-                    out.extend_from_slice(seq);
-                    out.push(b'\n');
-                }
-            }
+            write_record(rec.id, seq, qual, &mut r.out);
         }
     }
+}
+
+/// Append a record as FASTQ, or as FASTA when it has no qualities.
+#[inline]
+fn write_record(id: &[u8], seq: &[u8], qual: Option<&[u8]>, out: &mut Vec<u8>) {
+    write_named(&[id], seq, qual, out)
+}
+
+/// [`write_record`] with the name given in parts.
+#[inline]
+fn write_named(id: &[&[u8]], seq: &[u8], qual: Option<&[u8]>, out: &mut Vec<u8>) {
+    out.push(if qual.is_some() { b'@' } else { b'>' });
+    for part in id {
+        out.extend_from_slice(part);
+    }
+    out.push(b'\n');
+    out.extend_from_slice(seq);
+    if let Some(q) = qual {
+        out.extend_from_slice(b"\n+\n");
+        out.extend_from_slice(q);
+    }
+    out.push(b'\n');
+}
+
+/// Append a discarded input record, with the reason added to its name.
+fn write_failed(raw: &RecordRef, reason: FilterReason, out: &mut Vec<u8>) {
+    write_named(&[raw.id, b" filter=", reason.key().as_bytes()], raw.seq, raw.qual, out)
+}
+
+/// Append a merged read, named after R1 without its `/1` mate suffix.
+fn write_merged(r1_id: &[u8], m: &Merged, out: &mut Vec<u8>) {
+    let name = mate_base_name(r1_id);
+    let end = r1_id.iter().position(|b| b.is_ascii_whitespace()).unwrap_or(r1_id.len());
+    write_named(&[name, &r1_id[end..]], &m.seq, (!m.qual.is_empty()).then_some(&m.qual), out)
 }
 
 /// Index sequence from an Illumina header (`1:N:0:ACGTACGT`, `#ACGT/1`).

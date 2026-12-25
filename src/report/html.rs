@@ -829,9 +829,13 @@ fn file_section(f: &FileStats, idx: usize, ch: &mut Charts) -> String {
             .as_ref()
             .map(|o| format!("<p class=\"note\">Processed reads written to <code>{}</code></p>", esc(o)))
             .unwrap_or_else(|| {
-                "<p class=\"note\">Statistics describe reads passing all filters (no output file was written).</p>"
+                "<p class=\"note\">Statistics describe reads passing all filters (they were not written to a file).</p>"
                     .into()
             });
+        let out = f.extra_outputs.iter().fold(out, |acc, o| {
+            let (n, path) = (format_number(o.reads), esc(&o.path));
+            format!("{acc}<p class=\"note\">{n} {} reads written to <code>{path}</code></p>", o.kind)
+        });
         let _ = write!(
             s,
             "<div class=\"chart-box\"><div class=\"chart-head\"><h3>Before / after processing</h3></div>{}{out}</div>",
@@ -866,6 +870,24 @@ fn file_section(f: &FileStats, idx: usize, ch: &mut Charts) -> String {
         row("Overlapping pairs", format!("{} ({:.1}%)", format_number(pair.overlapping_pairs), pair.overlap_pct()));
         if let Some((mean, med, mode)) = ins {
             row("Insert size mean / median / mode", format!("{mean:.1} / {med} / {mode} bp"));
+        }
+        if let (Some(m), Some(pct)) = (&pair.merged, pair.merged_pct()) {
+            row("Merged pairs", format!("{} ({pct:.1}% of passing pairs)", format_number(m.pairs)));
+            let q = m.mean_quality().map(|q| format!(" / Q{q:.1}")).unwrap_or_default();
+            row("Merged reads, mean length / quality", format!("{:.1} bp{q}", m.mean_length()));
+            row("Conflicting bases in merged overlaps", format_number(m.conflicts));
+        }
+        if let (Some(r), Some(pct)) = (&pair.read_through, pair.read_through_pct()) {
+            row("Adapter read-through (insert &lt; read)", format!("{} ({pct:.1}%)", format_number(r.pairs)));
+            for (m, a) in r.adapters.iter().enumerate() {
+                if let Some(a) = a {
+                    let name = a.known_as.as_deref().unwrap_or("not a built-in adapter");
+                    row(
+                        &format!("Adapter found in R{}", m + 1),
+                        format!("<code>{}</code><br>{}", esc(&a.sequence), esc(name)),
+                    );
+                }
+            }
         }
         if pair.name_mismatches > 0 {
             row(

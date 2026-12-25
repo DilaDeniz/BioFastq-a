@@ -10,6 +10,7 @@ EXAMPLES:
   biofastq-a *.fastq.gz --headless -o qc/            batch QC (+ batch_report.html)
   biofastq-a --paired *_R1_*.fq.gz *_R2_*.fq.gz       auto-pair R1/R2 files
   biofastq-a R1.fq.gz --in2 R2.fq.gz --trim --poly-g  paired-end trimming
+  biofastq-a R1.fq.gz --in2 R2.fq.gz --trim --merge   merge overlapping mates
   biofastq-a reads.fq.gz --trim --cut-right --min-length 50 --max-ee 2
   zcat run.fq.gz | biofastq-a - --headless            read from stdin
   biofastq-a ont.fastq.gz --long-read --min-length 1000 --min-quality 10 --trim
@@ -19,6 +20,7 @@ OUTPUT FILES (in --output-dir):
   <sample>_report.html     interactive, self-contained HTML report
   <sample>_report.json     machine-readable metrics (schema_version 2)
   <sample>_trimmed.fastq.gz  processed reads (--trim / --out1)
+  <sample>_merged.fastq.gz   merged read pairs (--merge)
   batch_report.html|json   overview of all samples (when several are given)
   <stem>_mqc.json          MultiQC custom content (--multiqc)
   <stem>_summary.tsv       one row per file (--tsv)
@@ -133,6 +135,13 @@ pub struct Cli {
     /// Output path for processed R2 reads (paired-end).
     #[arg(long, value_name = "FILE", help_heading = "Trimming", requires = "out1")]
     pub out2: Option<String>,
+    /// Paired-end: merge overlapping mates into one read (consensus of both). Merged pairs go to
+    /// <sample>_merged.fastq.gz, the other pairs to the usual R1/R2 outputs.
+    #[arg(long, help_heading = "Trimming")]
+    pub merge: bool,
+    /// Output path for merged reads.
+    #[arg(long, value_name = "FILE", help_heading = "Trimming", requires = "merge")]
+    pub merged_out: Option<String>,
     /// gzip level for processed reads (0-9).
     #[arg(long, value_name = "N", default_value_t = 4, value_parser = clap::value_parser!(u32).range(0..=9), help_heading = "Trimming")]
     pub compression_level: u32,
@@ -213,6 +222,12 @@ pub struct Cli {
     /// Discard reads (pairs) from the PhiX spike-in.
     #[arg(long, help_heading = "Filtering")]
     pub remove_phix: bool,
+    /// Write discarded reads here as they were in the input, with `filter=<reason>` added to the name.
+    #[arg(long, value_name = "FILE", help_heading = "Filtering")]
+    pub failed_out: Option<String>,
+    /// Paired-end: write reads that pass while their mate is discarded here (R1 and R2 in one file).
+    #[arg(long, value_name = "FILE", help_heading = "Filtering")]
+    pub unpaired_out: Option<String>,
 
     // ----- Performance / misc ---------------------------------------------
     /// Worker threads (default: all cores).
@@ -278,6 +293,12 @@ impl Cli {
         if self.correction && !paired {
             return Err("--correction needs paired-end input (--in2 or --paired)".into());
         }
+        if self.merge && !paired {
+            return Err("--merge needs paired-end input (--in2 or --paired)".into());
+        }
+        if self.unpaired_out.is_some() && !paired {
+            return Err("--unpaired-out needs paired-end input (--in2 or --paired)".into());
+        }
         let umi = match &self.umi {
             Some(u) if u.loc == UmiLoc::Read2 && !paired => {
                 return Err("--umi read2 needs paired-end input (--in2 or --paired)".into());
@@ -298,6 +319,7 @@ impl Cli {
                 || self.dedup
                 || self.correction
                 || self.remove_phix
+                || self.merge
                 || umi.is_some(),
             trim_adapters: self.trim,
             out1: self.out1.clone(),
@@ -342,6 +364,10 @@ impl Cli {
             umi,
             remove_phix: self.remove_phix,
             optical_distance: self.optical_distance,
+            merge: self.merge,
+            merged_out: self.merged_out.clone(),
+            unpaired_out: self.unpaired_out.clone(),
+            failed_out: self.failed_out.clone(),
         })
     }
 }

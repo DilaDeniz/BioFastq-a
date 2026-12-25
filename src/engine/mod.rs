@@ -29,7 +29,7 @@ use crate::core::dedup::Deduper;
 use crate::core::detect_long_read;
 use crate::core::fastq::{detect_phred_offset, RecordSpan};
 use crate::core::qc::{finish_file, finish_pair, snapshot, FinishInfo};
-use crate::types::{file_stem, FileStats, LogLevel, PhredMode, ProcessConfig, SharedState};
+use crate::types::{common_stem, file_stem, FileStats, LogLevel, PhredMode, ProcessConfig, ReadOutput, SharedState};
 
 use output::{encode, OutputSink};
 use source::{convert_phred64, Batch, BatchLimits, Format, Source};
@@ -89,6 +89,64 @@ pub fn default_output_path(cfg: &ProcessConfig, input: &str, fasta: bool) -> Str
     let ext = if fasta { "fasta" } else { "fastq" };
     let p = std::path::Path::new(&cfg.output_dir).join(format!("{}_trimmed.{ext}.gz", file_stem(input)));
     p.to_string_lossy().into_owned()
+}
+
+/// Default path for merged reads: `<output_dir>/<sample>_merged.<fastq|fasta>.gz`.
+pub fn default_merged_path(cfg: &ProcessConfig, r1: &str, r2: &str, fasta: bool) -> String {
+    let ext = if fasta { "fasta" } else { "fastq" };
+    let stem = common_stem(&file_stem(r1), &file_stem(r2));
+    let p = std::path::Path::new(&cfg.output_dir).join(format!("{stem}_merged.{ext}.gz"));
+    p.to_string_lossy().into_owned()
+}
+
+/// Fail if two outputs would be written to the same path.
+fn check_distinct(paths: &[&Option<String>]) -> io::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    match paths.iter().filter_map(|p| p.as_deref()).find(|p| !seen.insert(*p)) {
+        Some(p) => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("two outputs have the same path '{p}'"))),
+        None => Ok(()),
+    }
+}
+
+/// An optional output file and how its chunks are encoded.
+struct Out {
+    path: Option<String>,
+    sink: Option<OutputSink>,
+    enc: Encoding,
+}
+
+/// Chunk encoding of an [`Out`], usable from the worker threads.
+#[derive(Clone, Copy)]
+struct Encoding {
+    gzip: bool,
+    level: u32,
+}
+
+impl Encoding {
+    fn encode(self, raw: &mut Vec<u8>) -> Vec<u8> {
+        encode(std::mem::take(raw), self.gzip, self.level)
+    }
+}
+
+impl Out {
+    fn create(path: Option<String>, level: u32) -> io::Result<Self> {
+        let sink = path.as_deref().map(|p| OutputSink::create(p, level)).transpose()?;
+        let enc =
+            sink.as_ref().map_or(Encoding { gzip: false, level: 0 }, |s| Encoding { gzip: s.gzip(), level: s.level() });
+        Ok(Out { path, sink, enc })
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.sink.as_mut().map_or(Ok(()), |s| s.write(data))
+    }
+
+    /// Flush and close; returns the report entry when a file was written.
+    fn finish(self, kind: &'static str, reads: u64) -> io::Result<Option<ReadOutput>> {
+        if let Some(s) = self.sink {
+            s.finish()?;
+        }
+        Ok(self.path.map(|path| ReadOutput { kind, path, reads }))
+    }
 }
 
 /// Analyse one single-end file with default observers.
@@ -168,9 +226,11 @@ pub fn run_single(path: &str, cfg: &ProcessConfig, mon: &Monitor) -> io::Result<
         .unwrap_or_default();
     let fasta = src.format == Format::Fasta;
     let out_path = cfg.trim_output.then(|| cfg.out1.clone().unwrap_or_else(|| default_output_path(cfg, path, fasta)));
-    let sink = out_path.as_deref().map(|p| OutputSink::create(p, cfg.compression_level)).transpose()?;
-    let (gzip, level) = sink.as_ref().map(|s| (s.gzip(), s.level())).unwrap_or((false, 0));
-    let write = sink.is_some();
+    check_distinct(&[&out_path, &cfg.failed_out])?;
+    let out = Out::create(out_path.clone(), cfg.compression_level)?;
+    let failed = Out::create(cfg.failed_out.clone(), cfg.compression_level)?;
+    let (enc, failed_enc) = (out.enc, failed.enc);
+    let write = out_path.is_some();
 
     let mut info = FinishInfo {
         path: path.to_string(),
@@ -181,7 +241,7 @@ pub fn run_single(path: &str, cfg: &ProcessConfig, mon: &Monitor) -> io::Result<
         long_read,
         malformed: 0,
         mate: None,
-        trim_output_path: out_path.clone(),
+        trim_output_path: out_path,
         processing_secs: 0.0,
     };
 
@@ -213,12 +273,13 @@ pub fn run_single(path: &str, cfg: &ProcessConfig, mon: &Monitor) -> io::Result<
             .enumerate()
             .map(|(i, (c, d))| (p.ctx(index + (i * size) as u64, long_read, write), c, d))
             .collect();
-        let results: Vec<(ChunkResult, Vec<u8>)> = jobs
+        let results: Vec<SinglePart> = jobs
             .into_par_iter()
             .map(|(ctx, spans, dups)| {
                 let mut r = an.process_chunk_marked(ctx, spans.iter().map(|s| s.get(data)).zip(dups.iter().copied()));
-                let out = encode(std::mem::take(&mut r.out), gzip, level);
-                (r, out)
+                let out = enc.encode(&mut r.out);
+                let failed = failed_enc.encode(&mut r.failed);
+                (r, out, failed)
             })
             .collect();
         index += batch.spans.len() as u64;
@@ -227,96 +288,102 @@ pub fn run_single(path: &str, cfg: &ProcessConfig, mon: &Monitor) -> io::Result<
 
     let (tx, rx) = bounded::<io::Result<Batch>>(2);
     let (mtx, mrx) = bounded::<SingleMsg>(2);
-    let (acc, sink, progress) =
-        std::thread::scope(|scope| -> io::Result<(FileAccumulator, Option<OutputSink>, u64)> {
-            scope.spawn(move || loop {
-                if mon.cancelled() {
+    type Merged = (FileAccumulator, [Out; 2], u64);
+    let (acc, [out, failed], progress) = std::thread::scope(|scope| -> io::Result<Merged> {
+        scope.spawn(move || loop {
+            if mon.cancelled() {
+                break;
+            }
+            match src.next_batch(limits) {
+                Ok(Some(b)) => {
+                    if tx.send(Ok(b)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
                     break;
                 }
-                match src.next_batch(limits) {
-                    Ok(Some(b)) => {
-                        if tx.send(Ok(b)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        break;
-                    }
+            }
+        });
+        // Merger: absorbs results in input order and writes the output while
+        // the driver already processes the next batch.
+        let (params, info, an) = (&params, &info, &an);
+        let merger = scope.spawn(move || -> io::Result<Merged> {
+            let (mut acc, mut out, mut failed, mut progress) = (acc, out, failed, 0u64);
+            let mut last_snap = Instant::now() - SNAPSHOT_EVERY;
+            for msg in mrx {
+                acc.malformed += msg.malformed;
+                for (r, passed_bytes, failed_bytes) in msg.results {
+                    acc.absorb(r);
+                    out.write(&passed_bytes)?;
+                    failed.write(&failed_bytes)?;
                 }
-            });
-            // Merger: absorbs results in input order and writes the output while
-            // the driver already processes the next batch.
-            let (params, info, an) = (&params, &info, &an);
-            let merger = scope.spawn(move || -> io::Result<(FileAccumulator, Option<OutputSink>, u64)> {
-                let (mut acc, mut sink, mut progress) = (acc, sink, 0u64);
-                let mut last_snap = Instant::now() - SNAPSHOT_EVERY;
-                for msg in mrx {
-                    acc.malformed += msg.malformed;
-                    for (r, out) in msg.results {
-                        acc.absorb(r);
-                        if let Some(s) = sink.as_mut() {
-                            s.write(&out)?;
-                        }
-                    }
-                    *params.lock().unwrap_or_else(|e| e.into_inner()) = acc.params();
-                    progress = msg.progress;
-                    if mon.wants_snapshots() && last_snap.elapsed() >= SNAPSHOT_EVERY {
-                        last_snap = Instant::now();
-                        mon.publish(snapshot(&acc, &an.adapters, info, progress));
-                    }
+                *params.lock().unwrap_or_else(|e| e.into_inner()) = acc.params();
+                progress = msg.progress;
+                if mon.wants_snapshots() && last_snap.elapsed() >= SNAPSHOT_EVERY {
+                    last_snap = Instant::now();
+                    mon.publish(snapshot(&acc, &an.adapters, info, progress));
                 }
-                Ok((acc, sink, progress))
-            });
-            let driven = (|| -> io::Result<()> {
-                if let Some(b) = first.take() {
-                    if mtx.send(process(b)).is_err() {
-                        return Ok(());
-                    }
+            }
+            Ok((acc, [out, failed], progress))
+        });
+        let driven = (|| -> io::Result<()> {
+            if let Some(b) = first.take() {
+                if mtx.send(process(b)).is_err() {
+                    return Ok(());
                 }
-                for b in rx {
-                    if mon.cancelled() {
-                        return Err(interrupted());
-                    }
-                    if mtx.send(process(b?)).is_err() {
-                        break;
-                    }
+            }
+            for b in rx {
+                if mon.cancelled() {
+                    return Err(interrupted());
                 }
-                Ok(())
-            })();
-            drop(mtx);
-            let merged = merger.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-            driven?;
-            merged
-        })?;
+                if mtx.send(process(b?)).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        drop(mtx);
+        let merged = merger.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+        driven?;
+        merged
+    })?;
     if mon.cancelled() {
         return Err(interrupted());
     }
-    if let Some(s) = sink {
-        s.finish()?;
-    }
+    out.finish("processed", acc.main.reads)?;
+    let failed = failed.finish("failed", acc.filter.total())?;
     info.malformed = acc.malformed;
     info.processing_secs = t0.elapsed().as_secs_f64();
     if acc.malformed > 0 {
         mon.log(LogLevel::Warning, format!("{path}: {} malformed record(s) skipped", acc.malformed));
     }
     let mut stats = finish_file(acc, &an.adapters, info);
+    stats.extra_outputs.extend(failed);
     if stats.file_size == 0 {
         stats.bytes_processed = progress;
     }
     Ok(stats)
 }
 
+/// One single-end chunk: its result, and the encoded passing and failed reads.
+type SinglePart = (ChunkResult, Vec<u8>, Vec<u8>);
+
 /// Results of one single-end batch, in input order.
 struct SingleMsg {
-    results: Vec<(ChunkResult, Vec<u8>)>,
+    results: Vec<SinglePart>,
     malformed: u64,
     progress: u64,
 }
 
-/// One paired chunk: its result, the R1 and R2 output, and the R1 and R2 bytes read.
-type PairPart = (PairChunkResult, Vec<u8>, Vec<u8>, u64, u64);
+/// Output files of a paired-end run: R1, R2, merged, unpaired and failed reads.
+const PAIR_OUTPUTS: usize = 5;
+
+/// One paired chunk: its result, the encoded data for each output file, and
+/// the malformed R1 and R2 records.
+type PairPart = (PairChunkResult, [Vec<u8>; PAIR_OUTPUTS], u64, u64);
 
 /// Results of one paired-end segment, in input order.
 struct PairMsg {
@@ -365,14 +432,14 @@ pub fn run_pair(
     } else {
         (None, None)
     };
-    if out1.is_some() && out1 == out2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "R1 and R2 output paths are identical"));
-    }
-    let sink1 = out1.as_deref().map(|p| OutputSink::create(p, cfg.compression_level)).transpose()?;
-    let sink2 = out2.as_deref().map(|p| OutputSink::create(p, cfg.compression_level)).transpose()?;
-    let (gzip1, level) = sink1.as_ref().map(|s| (s.gzip(), s.level())).unwrap_or((false, 0));
-    let gzip2 = sink2.as_ref().is_some_and(|s| s.gzip());
-    let write = sink1.is_some();
+    let merged_out = (cfg.trim_output && cfg.merge)
+        .then(|| cfg.merged_out.clone().unwrap_or_else(|| default_merged_path(cfg, r1_path, r2_path, fasta)));
+    check_distinct(&[&out1, &out2, &merged_out, &cfg.unpaired_out, &cfg.failed_out])?;
+    let create = |p: &Option<String>| Out::create(p.clone(), cfg.compression_level);
+    let outs: [Out; PAIR_OUTPUTS] =
+        [create(&out1)?, create(&out2)?, create(&merged_out)?, create(&cfg.unpaired_out)?, create(&cfg.failed_out)?];
+    let enc = outs.each_ref().map(|o| o.enc);
+    let write = out1.is_some();
 
     let mk_info = |path: &str, src: &Source, phred: u8, id: Vec<u8>, mate: u8, out: &Option<String>| FinishInfo {
         path: path.to_string(),
@@ -459,9 +526,10 @@ pub fn run_pair(
                         _ => {}
                     }
                 }
-                let o1 = encode(std::mem::take(&mut pr.r1.out), gzip1, level);
-                let o2 = encode(std::mem::take(&mut pr.r2.out), gzip2, level);
-                (pr, o1, o2, bad1, bad2)
+                let raw = [&mut pr.r1.out, &mut pr.r2.out, &mut pr.merged, &mut pr.unpaired, &mut pr.failed];
+                let mut enc = enc.iter();
+                let data = raw.map(|d| enc.next().expect("one encoding per output").encode(d));
+                (pr, data, bad1, bad2)
             })
             .collect();
         index += sa.len() as u64;
@@ -470,7 +538,7 @@ pub fn run_pair(
 
     let (tx, rx) = bounded::<io::Result<PairSegment>>(4);
     let (mtx, mrx) = bounded::<PairMsg>(2);
-    type Merged = (FileAccumulator, FileAccumulator, PairAccum, Option<OutputSink>, Option<OutputSink>);
+    type Merged = (FileAccumulator, FileAccumulator, PairAccum, [Out; PAIR_OUTPUTS]);
     let (merged, leftover) = std::thread::scope(|scope| -> io::Result<(Merged, (u64, u64))> {
         let producer_leftover = scope.spawn(move || -> (u64, u64) {
             let mut logged = 0usize;
@@ -537,31 +605,28 @@ pub fn run_pair(
         // the driver already processes the next segment.
         let (params, info1, an) = (&params, &info1, &an);
         let merger = scope.spawn(move || -> io::Result<Merged> {
-            let (mut acc1, mut acc2, mut pair, mut sink1, mut sink2) = (acc1, acc2, pair, sink1, sink2);
+            let (mut acc1, mut acc2, mut pair, mut outs) = (acc1, acc2, pair, outs);
             let mut last_snap = Instant::now() - SNAPSHOT_EVERY;
             for msg in mrx {
-                for (pr, o1, o2, bad1, bad2) in msg.results {
+                for (pr, data, bad1, bad2) in msg.results {
                     acc1.absorb(pr.r1);
                     acc2.absorb(pr.r2);
                     pair.merge(&pr.pair);
                     acc1.malformed += bad1;
                     acc2.malformed += bad2;
-                    if let Some(s) = sink1.as_mut() {
-                        s.write(&o1)?;
-                    }
-                    if let Some(s) = sink2.as_mut() {
-                        s.write(&o2)?;
+                    for (out, d) in outs.iter_mut().zip(&data) {
+                        out.write(d)?;
                     }
                 }
                 *params.lock().unwrap_or_else(|e| e.into_inner()) = (acc1.params(), pair.complexity_threshold());
                 if mon.wants_snapshots() && last_snap.elapsed() >= SNAPSHOT_EVERY {
                     last_snap = Instant::now();
                     let mut snap = snapshot(&acc1, &an.adapters, info1, msg.progress);
-                    snap.pair = Some(finish_pair(&pair, None));
+                    snap.pair = Some(finish_pair(&pair, None, &an.adapters));
                     mon.publish(snap);
                 }
             }
-            Ok((acc1, acc2, pair, sink1, sink2))
+            Ok((acc1, acc2, pair, outs))
         });
         let driven = (|| -> io::Result<()> {
             for seg in rx {
@@ -580,7 +645,7 @@ pub fn run_pair(
         driven?;
         Ok((merged?, leftover))
     })?;
-    let (acc1, acc2, pair, sink1, sink2) = merged;
+    let (acc1, acc2, pair, outs) = merged;
     if mon.cancelled() {
         return Err(interrupted());
     }
@@ -598,21 +663,29 @@ pub fn run_pair(
             format!("{} pair(s) have mismatched read names — are R1 and R2 in the same order?", pair.name_mismatches),
         );
     }
-    if let Some(s) = sink1 {
-        s.finish()?;
-    }
-    if let Some(s) = sink2 {
-        s.finish()?;
-    }
+    let [o1, o2, merged_out, unpaired_out, failed_out] = outs;
+    o1.finish("processed", pair.pairs_passed)?;
+    o2.finish("processed", pair.pairs_passed)?;
+    let merged_pairs = pair.merged.as_ref().map_or(0, |m| m.pairs);
+    let extra: Vec<ReadOutput> = [
+        merged_out.finish("merged", merged_pairs)?,
+        unpaired_out.finish("unpaired", pair.unpaired_reads)?,
+        failed_out.finish("failed", pair.failed_reads)?,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let secs = t0.elapsed().as_secs_f64();
     info1.malformed = acc1.malformed;
     info2.malformed = acc2.malformed;
     info1.processing_secs = secs;
     info2.processing_secs = secs;
-    let ps = finish_pair(&pair, Some(&info1.first_id));
+    let ps = finish_pair(&pair, Some(&info1.first_id), &an.adapters);
     let mut a = finish_file(acc1, &an.adapters, info1);
     let mut b = finish_file(acc2, &an.adapters, info2);
     a.pair = Some(ps.clone());
     b.pair = Some(ps);
+    a.extra_outputs = extra.clone();
+    b.extra_outputs = extra;
     Ok((a, b))
 }
