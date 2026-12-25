@@ -58,13 +58,13 @@ pub static ERR_PROB: [f32; 256] = {
 pub fn expected_errors(qual: &[u8]) -> f64 {
     // Four independent sums, so the additions do not wait on each other.
     let mut acc = [0f32; 4];
-    let mut chunks = qual.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rest) = qual.as_chunks::<4>();
+    for c in chunks {
         for k in 0..4 {
             acc[k] += ERR_PROB[c[k] as usize];
         }
     }
-    let rest: f32 = chunks.remainder().iter().map(|&b| ERR_PROB[b as usize]).sum();
+    let rest: f32 = rest.iter().map(|&b| ERR_PROB[b as usize]).sum();
     (((acc[0] + acc[1]) + (acc[2] + acc[3])) + rest) as f64
 }
 

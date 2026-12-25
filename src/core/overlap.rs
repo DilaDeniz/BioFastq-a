@@ -45,16 +45,15 @@ fn mismatches_within(a: &[u8], b: &[u8], limit: usize) -> bool {
     let (a, b) = (&a[..n], &b[..n]);
     let limit = limit as u32;
     let mut mm = 0u32;
-    let (mut ca, mut cb) = (a.chunks_exact(8), b.chunks_exact(8));
-    for (x, y) in (&mut ca).zip(&mut cb) {
-        let x = u64::from_ne_bytes(x.try_into().unwrap());
-        let y = u64::from_ne_bytes(y.try_into().unwrap());
+    let ((wa, ra), (wb, rb)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    for (x, y) in wa.iter().zip(wb) {
+        let (x, y) = (u64::from_ne_bytes(*x), u64::from_ne_bytes(*y));
         mm += nonzero_bytes((x ^ y) & CASE_MASK);
         if mm > limit {
             return false;
         }
     }
-    for (x, y) in ca.remainder().iter().zip(cb.remainder()) {
+    for (x, y) in ra.iter().zip(rb) {
         mm += ((x ^ y) & 0xDF != 0) as u32;
     }
     mm <= limit
