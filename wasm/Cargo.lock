@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "biofastq-a"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "aho-corasick",
  "flate2",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "biofastq-a-wasm"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "biofastq-a",
  "flate2",

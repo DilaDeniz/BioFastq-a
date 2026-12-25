@@ -4,7 +4,15 @@ All notable changes to BioFastq-A are documented here.
 
 ---
 
-## [Unreleased]
+## [2.6.0] — 2026-12-25
+
+### Summary
+
+v2.6.0 merges overlapping read pairs into consensus reads, can keep every discarded or orphaned read, and finds
+adapters it was not told about from the reads themselves. 2.4.0 and 2.5.0 were not published as releases, so when
+upgrading from 2.3.1 this release also brings everything listed under those versions in
+[CHANGELOG.md](https://github.com/DilaDeniz/BioFastq-a/blob/main/CHANGELOG.md): the rewritten parallel engine, overlap
+correction, duplicate removal, UMI extraction, library complexity, the error profile and the PhiX screen.
 
 ### New features
 
@@ -13,15 +21,15 @@ All notable changes to BioFastq-A are documented here.
     the R1/R2 outputs;
   - in the overlap, agreeing calls keep the higher quality; disagreeing calls take the more confident base with the
     difference of the two qualities;
-  - on 40,000 simulated 2 × 150 bp pairs with known fragments, the merged reads had 1,400 errors per Mb, against 3,161
-    for fastp's `--merge` (31,419 and 32,054 pairs merged);
+  - on 40,000 simulated 2 × 150 bp pairs with known fragments, reads merged with `--trim --merge` had 1,400 errors per
+    Mb, against 3,161 for fastp's `--merge` with its filters off (31,419 and 32,054 pairs merged);
   - the merged share, mean length and quality are in the HTML, JSON (`pair.merged`), TSV (`merged_percent`) and
     MultiQC reports.
 - **Discarded reads can be kept:**
   - `--failed-out FILE` writes discarded reads unmodified, with `filter=<reason>` added to the name;
   - `--unpaired-out FILE` writes processed reads whose mate was discarded;
-  - together with the usual outputs, every read of a well-formed record or pair ends up in exactly one file. The files and their read
-    counts are listed in the reports (`extra_outputs` in JSON).
+  - together with the usual outputs, every read of a well-formed record or pair ends up in exactly one file. The files
+    and their read counts are listed in the reports (`extra_outputs` in JSON).
 - **Adapters inferred from read-through** (paired-end; `--no-adapter` to skip):
   - pairs whose insert is shorter than the read show where the adapter starts, so each mate's adapter is reconstructed
     from the reads and named if it is a built-in or `--adapter` sequence;
@@ -32,6 +40,12 @@ All notable changes to BioFastq-A are documented here.
 
 - `merged_percent` is a new TSV column before `status`.
 - Two read outputs given the same path are now an error for every combination of output options.
+
+### Internal
+
+- New modules `core::merge` and `core::readthrough`, with tests that rebuild known fragments, account for every input
+  read across the output files, and compare the results at 1 and 4 threads.
+- Constant-size `chunks_exact` calls replaced by `as_chunks`, as current clippy asks.
 
 ---
 

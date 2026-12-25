@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
-[![Version](https://img.shields.io/badge/version-2.5.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.6.0-blue.svg)](CHANGELOG.md)
 [![Bioconda](https://img.shields.io/conda/dn/bioconda/biofastq-a.svg?label=Bioconda)](https://anaconda.org/bioconda/biofastq-a)
 
 One self-contained binary · no Java, no Python · also runs [in the browser](https://diladeniz.github.io/BioFastq-a/)
@@ -256,7 +256,7 @@ names (`S1_R1.fq.gz` + `S1_R2.fq.gz` → `S1`).
 
 ```jsonc
 {
-  "tool": "BioFastq-A", "version": "2.5.0", "schema_version": 2,
+  "tool": "BioFastq-A", "version": "2.6.0", "schema_version": 2,
   "generated": "2026-12-14 21:58:02", "processing_time_seconds": 1.37, "command": "biofastq-a bench_1m.fastq.gz",
   "files": [{
     "sample": "bench_1m", "file_path": "bench_1m.fastq.gz", "format": "FASTQ (gzip)", "phred_offset": 33,
