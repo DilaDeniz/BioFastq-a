@@ -338,7 +338,7 @@ function __wbg_get_imports() {
         __wbg___wbindgen_throw_4c88d8bf264fd984: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
-        __wbg_error_4fe8a398755bef2a: function(arg0, arg1) {
+        __wbg_error_77662746289b6e02: function(arg0, arg1) {
             console.error(getStringFromWasm0(arg0, arg1));
         },
         __wbg_getDate_a44b5f4a8c42a3c3: function(arg0) {
